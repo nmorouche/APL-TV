@@ -20,10 +20,23 @@
 
     var TV = global.TV, T = TV.t, S = TV.smart;
     var UA = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3";
+    /* (2.0, #82) The MAG box the portal is told it talks to: a MAG250 unless another is chosen (Settings > the playlist >
+       Box Model), as some portals only let in the model the provider registered. The boxes after the MAG250 give their
+       newer browser's name, as OTT Navigator does. */
+    var MODELS = ["MAG250", "MAG254", "MAG256", "MAG270", "MAG322", "MAG324", "MAG349", "MAG351", "MAG420", "MAG424", "MAG520", "MAG524"];
+    var UA_NEW = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 4 rev: 2721 Mobile Safari/533.3";
+    function modelOf(src) { var m = String(src && src.stb || "").toUpperCase(); return MODELS.indexOf(m) >= 0 ? m : "MAG250"; }
+    function uaOf(src) { return modelOf(src) === "MAG250" ? UA : UA_NEW; }
     var sessions = {};            // source id -> { api, token, at }
     var logins = {};              // source id -> the connection being made (one at a time: a new token can end the others)
-    // 80,000 movies and as many series (#30: a portal with more than 40,000 movies); 40,000 on a device with little memory
-    var MAX_PAGES = 60, JOBS = 8, MAX_ITEMS = TV.SMALL ? 40000 : 80000;
+    // 200,000 movies and as many series (#30, #84: a portal of 200,000 titles); 40,000 on a device with little memory.
+    // (2.0, #84) A category was cut at 60 pages (840 titles: "English Movies" showed 840 of its 36,000): 3,000 now, the
+    // pages left asked across the categories in turn (every category's 2nd page, then every 3rd...), not one after another
+    var MAX_PAGES = 3000, JOBS = 8, MAX_ITEMS = 200000;
+    /* (2.4.8, #84) With little memory it stopped at 40,000 movies and 40,000 series, from when a title weighed five times
+       more (js/titles.js) and a catalog had to be in memory whole (js/data.js capItems): a portal of 200,000 titles showed
+       a part of them. It stops now only when the page's memory is really full. */
+    function memoryFull() { var m = window.performance && performance.memory; return !!(TV.SMALL && m && m.usedJSHeapSize > 220 * 1048576); }
 
     /* "00:1a:79:12:34:56", "001A79123456" -> "00:1A:79:12:34:56" */
     function normMac(m) {
@@ -51,9 +64,9 @@
     }
     function headers(src, token) {
         var tz = "Europe/Paris";
-        try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || tz; } catch (e) {}
+        try { tz = (TV.clock && TV.clock.zone()) || Intl.DateTimeFormat().resolvedOptions().timeZone || tz; } catch (e) {}
         var root = normPortal(src.portal).replace(/\/(c|portal\.php|server\/load\.php|stalker_portal.*)$/i, "");
-        var h = { "User-Agent": UA, "X-User-Agent": "Model: MAG250; Link: WiFi", "Referer": root + "/c/",
+        var h = { "User-Agent": uaOf(src), "X-User-Agent": "Model: " + modelOf(src) + "; Link: WiFi", "Referer": root + "/c/",
                   "Cookie": "mac=" + encodeURIComponent(normMac(src.mac)) + "; stb_lang=en; timezone=" + encodeURIComponent(tz) };
         if (token) h.Authorization = "Bearer " + token;
         return h;
@@ -77,15 +90,18 @@
         });
     }
     function busy(e) { return !!e && (e.status === 429 || e.status === 503); }
+    /* An error and what it is (refused, notStalker, old, noLink): what to do next is read from that, never from its
+       words, which are in the screen's language (2.0: a token the portal forgot was never asked again in French) */
+    function err(msg, kind) { var e = new Error(msg); e[kind] = true; return e; }
     function req(src, api, params, token, timeout, tries) {
         tries = tries || 0;
         var url = api + "?" + params + (params.indexOf("JsHttpRequest") < 0 ? "&JsHttpRequest=1-xml" : "");
         return gate(src, function () { return TV.helper.sget(url, headers(src, token), timeout); }).then(function (text) {
             var j = null;
-            try { j = JSON.parse(text); } catch (e) { throw new Error(/authoriz|forbidden|access denied/i.test(text) ? T("The portal refused this MAC address.") : T("The portal did not answer as a Stalker portal.")); }
+            try { j = JSON.parse(text); } catch (e) { var no = /authoriz|forbidden|access denied/i.test(text); throw no ? err(T("The portal refused this MAC address."), "refused") : err(T("The portal did not answer as a Stalker portal."), "notStalker"); }
             return j && j.js !== undefined ? j.js : j;
         }, function (e) {
-            if (e && e.old) throw new Error(T("Stalker portals need the new install of APL TV: run APL Launcher Setup again (Samsung) or install the latest .ipk (LG) or .apk (Android) once."));
+            if (e && e.old) throw err(T("Stalker portals need the new install of APL TV: run APL Launcher Setup again (Samsung) or install the latest .ipk (LG) or .apk (Android) once."), "old");
             if (busy(e)) {
                 var g = gateOf(src);
                 if (tries < BUSY_WAIT.length) {
@@ -104,7 +120,7 @@
 
     /* ---------- the session ---------- */
     // Of the addresses tried, the error that tells the most: a MAC refused, then a portal that answered, then a 404
-    function worth(e) { return !e ? 0 : /refused this MAC/.test(e.message || "") ? 3 : e.status === 404 || /\b404\b/.test(e.message || "") ? 1 : 2; }
+    function worth(e) { return !e ? 0 : e.refused ? 3 : e.status === 404 || /\b404\b/.test(e.message || "") ? 1 : 2; }
     /* The session of this portal and MAC address: one changed in Settings needs a new handshake */
     function sameKey(s, src) { return !!s && s.key === normPortal(src.portal) + "|" + normMac(src.mac); }
     function login(src, fresh) {
@@ -119,27 +135,29 @@
     }
     function connect(src, s) {
         if (!normMac(src.mac)) return Promise.reject(new Error(T("The MAC address must look like 00:1A:79:12:34:56.")));
-        var apis = s && s.api ? [s.api] : apiCandidates(src.portal), lastErr = null;
+        /* (2.0) the address found before, only for the same portal: one typed again in Settings was still asked at its
+           old address until APL TV restarted (M8 07/12: 8815 changed to 8816, the catalog came from 8815) */
+        var apis = s && s.api && s.portal === normPortal(src.portal) ? [s.api] : apiCandidates(src.portal), lastErr = null;
         return apis.reduce(function (p, api) {
             return p.then(function (done) {
                 if (done) return done;
                 return req(src, api, "type=stb&action=handshake&token=&prehash=0", null, 20000).then(function (j) {
                     var token = j && j.token;
-                    if (!token) throw new Error(T("The portal did not answer as a Stalker portal."));
+                    if (!token) throw err(T("The portal did not answer as a Stalker portal."), "notStalker");
                     var prof = "type=stb&action=get_profile&hd=1&ver=" + encodeURIComponent("ImageDescription: 0.2.18-r23-250; PORTAL version: 5.6.1; API Version: JS API version: 343;") +
-                               "&num_banks=2&sn=" + encodeURIComponent(src.sn || "") + "&stb_type=MAG250&client_type=STB&image_version=218&video_out=hdmi&device_id=" + encodeURIComponent(src.id1 || "") +
+                               "&num_banks=2&sn=" + encodeURIComponent(src.sn || "") + "&stb_type=" + modelOf(src) + "&client_type=STB&image_version=218&video_out=hdmi&device_id=" + encodeURIComponent(src.id1 || "") +
                                "&device_id2=" + encodeURIComponent(src.id2 || "") + "&signature=&auth_second_step=1&hw_version=1.7-BD-00&not_valid_token=0&timestamp=" + Math.floor(Date.now() / 1000) + "&api_signature=262&prehash=0";
                     return req(src, api, prof, token, 20000).then(function (p) {
-                        if (p && (p.status === 1 || p.blocked === "1") && !p.id) throw new Error(T("The portal refused this MAC address."));
-                        var ses = { api: api, token: token, at: Date.now(), profile: p || {}, key: normPortal(src.portal) + "|" + normMac(src.mac) };
+                        if (p && (p.status === 1 || p.blocked === "1") && !p.id) throw err(T("The portal refused this MAC address."), "refused");
+                        var ses = { api: api, token: token, at: Date.now(), profile: p || {}, key: normPortal(src.portal) + "|" + normMac(src.mac), portal: normPortal(src.portal) };
                         sessions[src.id] = ses;
                         TV.log("stalker: connected (" + api.replace(/^https?:\/\/[^\/]+/, "") + ")");
                         return ses;
                     });
-                }).catch(function (e) { if (worth(e) > worth(lastErr)) lastErr = e; if (e && (e.busy || /new install/.test(e.message))) throw e; return null; });
+                }).catch(function (e) { if (worth(e) > worth(lastErr)) lastErr = e; if (e && (e.busy || e.old)) throw e; return null; });
             });
         }, Promise.resolve(null)).then(function (ses) {
-            if (!ses) throw lastErr || new Error(T("The portal did not answer as a Stalker portal."));
+            if (!ses) throw lastErr || err(T("The portal did not answer as a Stalker portal."), "notStalker");
             return ses;
         });
     }
@@ -149,14 +167,14 @@
        - the portal's own error or no answer: the same token again. A new handshake there ended the token of
          the other requests under way: 28 errors from a busy portal made 29 handshakes and 182 refused requests. */
     function tokenOk(j) { return !(j === null || j === undefined || j === false || (typeof j === "string" && /auth/i.test(j))); }
-    function tokenTrouble(e) { return !e || e.message === "token" || /refused this MAC|did not answer as a Stalker/.test(e.message || "") || e.status === 401 || e.status === 403; }
+    function tokenTrouble(e) { return !e || e.message === "token" || e.refused || e.notStalker || e.status === 401 || e.status === 403; }
     function call(src, params, timeout) {
         return login(src).then(function (s) {
             return req(src, s.api, params, s.token, timeout).then(function (j) {
                 if (!tokenOk(j)) throw new Error("token");
                 return j;
             }).catch(function (e) {
-                if (e && (e.busy || /new install/.test(e.message))) throw e;       // a busy portal was already asked again (req)
+                if (e && (e.busy || e.old)) throw e;       // a busy portal was already asked again (req)
                 var cur = sessions[src.id];
                 var next = !tokenTrouble(e) ? s : cur && cur.token !== s.token ? cur : null;
                 return (next ? Promise.resolve(next) : login(src, true)).then(function (s2) {
@@ -174,6 +192,104 @@
         });
     }
     function addr(src, kind, cmd, extra) { return "stalker:" + src.id + ":" + kind + ":" + encodeURIComponent(cmd || "") + (extra ? ":" + extra : ""); }
+    /* (2.0, #88) A channel's logo given as a file name only ("1234.png"): it is in the portal's logos folder
+       (misc/logos/320/, where Ministra keeps them and OTT Navigator looks), not at the portal's root */
+    /* (2.1.1, #84) A portal that leaves "logo" empty (none of 10,906 channels had one on an LG, while other players showed
+       them): the first other field that holds a picture's address or file name */
+    var IMG_RE = /\.(png|jpe?g|webp|gif|svg)(\?|$)/i;
+    function imgField(c) {
+        for (var k in c) if (c.hasOwnProperty(k) && k !== "logo" && typeof c[k] === "string" && IMG_RE.test(c[k])) return c[k];
+        return "";
+    }
+    function chanLogo(src, u) {
+        u = String(u || "").trim();
+        if (!u || /^https?:\/\//i.test(u) || u.indexOf("/") >= 0) return img(src, u);
+        var portal = normPortal(src.portal), root = portal.replace(/\/(c|portal\.php|server\/load\.php)$/i, "").replace(/\/stalker_portal.*$/i, "");
+        return root + (/\/stalker_portal/i.test(portal) || /stalker_portal/i.test(sessions[src.id] && sessions[src.id].api || "") ? "/stalker_portal" : "") + "/misc/logos/320/" + u;
+    }
+    /* (2.1, #84) The other sizes of a logo in the portal's logos folder, to try when the 320 one does not load (some
+       portals keep 240, 160 or 120 only): [] for any other address. For the screens that draw the logos (js/ui.js) */
+    var LOGO_DIR = /(\/misc\/logos\/)320(\/[^\/?#]+)$/i;
+    function logoAlternatives(u) {
+        u = String(u || "");
+        if (!LOGO_DIR.test(u)) return [];
+        return ["240", "160", "120"].map(function (s) { return u.replace(LOGO_DIR, "$1" + s + "$2"); });
+    }
+    /* (2.1, #84) what the channels' logos look like, for a report (as the Xtream ones, js/data.js): how many channels
+       have one, how many in the portal's logos folder (a file name only), and the first one's kind of address, its
+       server left out */
+    /* (2.1.2, #84) A portal whose list of all channels has no logo at all (two portals of one user, while OTT Navigator
+       showed every logo with them): the channels page by page (get_ordered_list, as OTT Navigator reads a category)
+       often have theirs. One page asked first; with logos in it, every page, 3 at a time, while the movies load. The
+       logos of the catalog from before are taken first, without asking anything, when they cover nearly all channels */
+    /* (2.3.3, #84) also when the list has the logos of only a few channels (20 % on an LG, the others empty): the
+       pages asked only when it had none at all, so 80 % of the channels stayed without one. Now: under 90 % */
+    function portalLogos(src, chans, old) {
+        var own = chans.filter(function (c) { return c.logo; }).length;
+        if (!chans.length || own >= chans.length * 0.9) return Promise.resolve();
+        var bySid = {}, had = 0;
+        ((old && old.live && old.live.chans) || []).forEach(function (c) { if (c.logo && c.sid != null) bySid[c.sid] = c.logo; });
+        chans.forEach(function (c) { if (c.logo || bySid[c.sid]) had++; });
+        if (had >= chans.length * 0.9) {
+            chans.forEach(function (c) { if (!c.logo && bySid[c.sid]) c.logo = bySid[c.sid]; });
+            TV.log("stalker logos: " + had + " of " + chans.length + " kept from before");
+            return Promise.resolve();
+        }
+        var params = "type=itv&action=get_ordered_list&genre=*&force_ch_link_check=&fav=0&sortby=number&hd=0", t0 = Date.now(), got = 0;
+        function take(j) {
+            ((j && j.data) || []).forEach(function (c) { var u = c && c.id != null && (c.logo || imgField(c)); if (u && !bySid[c.id]) { bySid[c.id] = chanLogo(src, u); got++; } });
+        }
+        bySid = {};
+        return page(src, params, 1).then(function (j) {
+            take(j);
+            if (!got) {
+                var d0 = j && j.data && j.data[0];
+                TV.log("stalker logos: none page by page either" + (d0 ? " (a channel's fields: " + Object.keys(d0).slice(0, 60).join(",") + ")" : ""));
+                return byNumber(src, chans);
+            }
+            var total = parseInt(j && j.total_items, 10) || chans.length, per = parseInt(j && j.max_page_items, 10) || ((j && j.data) || []).length || 14;
+            var list = [];
+            for (var n = 2, last = Math.min(1500, Math.ceil(total / Math.max(1, per))); n <= last; n++) list.push(n);
+            return eachLimit(list, 3, function (n) { return page(src, params, n).then(take, function () {}); }).then(function () {
+                var set = 0;
+                chans.forEach(function (c) { if (!c.logo && bySid[c.sid]) { c.logo = bySid[c.sid]; set++; } });
+                TV.log("stalker logos: " + set + " of " + chans.length + " channels found page by page (" + (list.length + 1) + " pages, " + Math.round((Date.now() - t0) / 1000) + " s)");
+            });
+        }, function (e) { TV.log("stalker logos: page by page: " + e.message); });
+    }
+    /* (2.4.8, #84) The portal says no logo for any channel, and other players show them with it: Ministra names a logo's file
+       after the channel's number ("1032.png" in misc/logos/320). Eight channels tried; when most of them have a picture,
+       every channel gets its own that way. The report says what came. */
+    function byNumber(src, chans) {
+        var some = [], step = Math.max(1, Math.floor(chans.length / 8)), i, exts = ["png", "jpg"];
+        for (i = 0; i < chans.length && some.length < 8; i += step) if (/^\d+$/.test(String(chans[i].sid))) some.push(chans[i]);
+        if (some.length < 4) return;
+        function there(u) {
+            return new Promise(function (r) {
+                var im = new Image(), t = setTimeout(function () { im.src = ""; r(false); }, 8000);
+                im.onload = function () { clearTimeout(t); r(im.naturalWidth > 1); };
+                im.onerror = function () { clearTimeout(t); r(false); };
+                im.src = u;
+            });
+        }
+        return exts.reduce(function (p, ext) {
+            return p.then(function (found) {
+                if (found) return found;
+                return Promise.all(some.map(function (c) { return there(chanLogo(src, c.sid + "." + ext)); })).then(function (l) {
+                    var n = l.filter(Boolean).length;
+                    TV.log("stalker logos: by the channel's number (." + ext + "): " + n + " of " + some.length);
+                    return n * 2 > some.length ? ext : "";
+                });
+            });
+        }, Promise.resolve("")).then(function (ext) { if (ext) chans.forEach(function (c) { if (!c.logo && c.sid != null) c.logo = chanLogo(src, c.sid + "." + ext); }); });
+    }
+    function logoLine(chans, sample) {
+        var withLogo = chans.filter(function (c) { return c.logo; }), inDir = withLogo.filter(function (c) { return LOGO_DIR.test(c.logo); }).length, l0 = withLogo[0] && withLogo[0].logo;
+        TV.log("stalker logos: " + withLogo.length + " of " + chans.length + " channels have a logo" + (inDir ? " (" + inDir + " given as a file name, read in the portal's logos folder)" : "") +
+               (l0 ? ", like " + String(l0).replace(/^(https?:\/\/)[^\/]+/i, "$1…").replace(/[?#].*$/, "").slice(0, 70) : ""));
+        // none: the names of the fields a channel has (no values), to see where such a portal keeps them
+        if (!withLogo.length && sample) TV.log("stalker logos: a channel's fields: " + Object.keys(sample).slice(0, 60).join(","));
+    }
     function img(src, u) {
         if (!u) return "";
         if (/^https?:\/\//i.test(u)) return u;
@@ -213,66 +329,161 @@
                 var count = Math.min(MAX_PAGES, Math.ceil(total / Math.max(1, per)));
                 for (var n = 2; n <= count; n++) rest.push({ ct: ct, params: params, p: n });
             }, function (e) { TV.log("stalker: " + ct.name + ": " + e.message); });
-        }).then(function () { return rest; });
-    }
-    /* done(): one page more, for the share loaded so far (Settings shows it, #36) */
-    function restPages(src, rest, add, full, done) {
-        return eachLimit(rest, JOBS, function (r) {
-            if (full(r)) { if (done) done(); return; }
-            return page(src, r.params, r.p).then(function (j) { add((j && j.data) || [], r.ct); }, function (e) { TV.log("stalker: " + r.ct.name + " page " + r.p + ": " + e.message); })
-                .then(function () { if (done) done(); });
+        }).then(function () {
+            var i = 0; rest.forEach(function (r) { r.i = i++; });
+            return rest.sort(function (a, b) { return a.p - b.p || a.i - b.i; });
         });
     }
+    /* done(): one page more, for the share loaded so far (Settings shows it, #36) */
+    /* (2.1, #84) A big portal refused some pages deep in its lists (57 of them on an LG, 800 titles missing until the next
+       full refresh): those are asked again at the end, one at a time, 1.2 s apart; ten refused in a row and it stops */
+    function restPages(src, rest, add, full, done) {
+        var missed = [];
+        return eachLimit(rest, JOBS, function (r) {
+            if (full(r)) { if (done) done(); return; }
+            return page(src, r.params, r.p).then(function (j) { add((j && j.data) || [], r.ct); }, function (e) {
+                if (e && e.refused && missed.length < 500) { missed.push(r); return; }
+                TV.log("stalker: " + r.ct.name + " page " + r.p + ": " + e.message);
+            }).then(function () { if (done) done(); });
+        }).then(function () {
+            if (!missed.length) return;
+            TV.log("stalker: " + missed.length + " pages refused by the portal, asked again one at a time");
+            var came = 0, inRow = 0;
+            return missed.reduce(function (p, r) {
+                return p.then(function () {
+                    if (inRow >= 10 || full(r)) return;
+                    return new Promise(function (ok) { setTimeout(ok, 1200); }).then(function () { return page(src, r.params, r.p); })
+                        .then(function (j) { inRow = 0; came++; add((j && j.data) || [], r.ct); }, function () { inRow++; });
+                });
+            }, Promise.resolve()).then(function () { TV.log("stalker: refused pages asked again: " + came + " came" + (came < missed.length ? ", " + (missed.length - came) + " still missing" : "")); });
+        });
+    }
+    /* (2.1.1, #84) The refresh of a big portal: its new titles only. Each category is read from its newest page on
+       (sortby=added) until a page brings a title already there, or 25 pages, instead of its thousands of pages again
+       (an LG closed 2 minutes into Refresh Now, with the 196,000 titles from before still in memory). known(ct): the ids
+       of that category's titles from before; key(m): a title's id as the catalog writes it. */
+    function newPages(src, list, paramsOf, add, known, key) {
+        var asked = 0, found = 0;
+        var seenCats = [];
+        return eachLimit(list, JOBS, function (ct) {
+            var had = known(ct), params = paramsOf(ct), n = 1, at = null;
+            return (function next() {
+                return page(src, params, n).then(function (j) {
+                    asked++;
+                    var d = (j && j.data) || [], fresh = d.filter(function (m) { return m && !had[key(m)]; });
+                    var total = parseInt(j && j.total_items, 10) || d.length, per = parseInt(j && j.max_page_items, 10) || d.length || 14;
+                    found += fresh.length;
+                    // (2.4.8) how many the portal says this category has, for the pages never read (tailPages)
+                    if (!at) seenCats.push(at = { ct: ct, params: params, total: total, per: per, fresh: 0 });
+                    at.fresh += fresh.length;
+                    add(fresh, ct);
+                    if (fresh.length < d.length || !d.length || n >= 25 || n >= Math.ceil(total / Math.max(1, per))) return;
+                    n++;
+                    return next();
+                }, function (e) { TV.log("stalker: " + ct.name + " page " + n + ": " + e.message); });
+            })();
+        }).then(function () { return { pages: asked, found: found, cats: seenCats }; });
+    }
+    /* (2.4.8, #84) What a catalog from before never got: a loading cut in the middle (APL TV closed, pages refused), or
+       stopped at a limit. The categories were read page by page, all together, so each one has its newest titles and lacks
+       the rest: its pages go on from there. nIn(ct): how many of its titles are here; whole(ct): how many of them, from
+       the newest, without a hole (the old limit went on with the series once the movies were full, and left those out);
+       done: the total of a category already read to its end (some titles of a portal never come: not asked again at each
+       refresh). */
+    function tailPages(seenCats, nIn, whole, done) {
+        var rest = [], i = 0;
+        seenCats.forEach(function (c) {
+            var have = nIn(c.ct) + c.fresh, miss = c.total - have, last = Math.min(MAX_PAGES, Math.ceil(c.total / Math.max(1, c.per)));
+            if (miss <= Math.max(c.per, c.total * 0.01) || (done[c.ct.id] && c.total - done[c.ct.id] <= c.fresh + c.per)) return;
+            for (var p = Math.max(2, Math.floor((whole(c.ct) + c.fresh) / Math.max(1, c.per)) - JOBS); p <= last; p++) rest.push({ ct: c.ct, params: c.params, p: p, i: i++ });
+        });
+        return rest.sort(function (a, b) { return a.p - b.p || a.i - b.i; });
+    }
     /* The catalog. onFirst(out), when given, is called once the channels and the first page of every category
-       are in: the screen can be used while the other pages come (#19: a big portal took minutes). */
-    function load(src, progress, base, onFirst) {
-        var out = base, vodCats = {};
+       are in: the screen can be used while the other pages come (#19: a big portal took minutes).
+       liveOnly (2.1, #84): its channels only (out.keptVod: js/data.js keeps the movies and series from before). A big
+       portal's movies and series are thousands of pages: read again at each refresh, they took 30 to 60 minutes on an
+       LG TV, and APL TV closed in the middle */
+    function load(src, progress, base, onFirst, liveOnly, prev, old) {
+        // (#179) what this playlist is not asked for: a portal's movies and series are its long part
+        var skip = src.skip || {};
+        var out = base, vodCats = {}, nM = prev ? count1(prev.movies) : 0, nS = prev ? count1(prev.series) : 0;
+        function count1(p) { return p.capped ? p.capped.n : p.items.length; }
+        function countIn(p, id) { return p.capped && p.capped.total ? p.capped.total[id] || 0 : p.items.reduce(function (n, x) { return n + (x.cat === id ? 1 : 0); }, 0); }
+        // (2.4.8) small as they come (js/titles.js), not once all are there
+        var mk = TV.titles ? { m: TV.titles.maker(src.id, "movies").any, s: TV.titles.maker(src.id, "series").any } : { m: function (x) { return x; }, s: function (x) { return x; } };
+        var stopped = false, looked = 0;
+        function fullM() { return stopped || nM >= MAX_ITEMS || tooMuch(); }
+        function fullS() { return stopped || nS >= MAX_ITEMS || tooMuch(); }
+        function tooMuch() {
+            if (++looked % 64 || !memoryFull()) return false;
+            stopped = true;
+            TV.log("stalker: this screen's memory is full: stopped at " + nM + " movies and " + nS + " series");
+            return true;
+        }
+        /* prev (2.1.1, #84): the catalog from before, for a refresh of the new titles only (newPages): the ids of its
+           titles by category, made once */
+        var byCat = null;
+        function knownIn() {
+            var cs = Array.prototype.slice.call(arguments), had = {};
+            if (!byCat) {
+                byCat = {};
+                [prev.movies.items, prev.series.items].forEach(function (list) {
+                    for (var i = 0; i < list.length; i++) { var it = list[i]; (byCat[it.cat] = byCat[it.cat] || []).push(it.id); }
+                });
+            }
+            cs.forEach(function (c) { (byCat[c] || []).forEach(function (id) { had[id] = 1; }); });
+            return had;
+        }
         out.type = "stalker";
         /* A series filed among the movies (is_series): many portals keep their shows in the video club (#30). It goes to
            Series, in a category of the same name. Its episodes come with it when the portal lists them there, or are
            asked when its page opens (seriesInfo). */
         function addVodSeries(s, ct) {
-            if (out.series.items.length >= MAX_ITEMS) return;
+            if (skip.series || fullS()) return;
+            nS++;
             var cid = src.id + ":v" + ct.id.split(":").pop();
             ct.hasSeries = true;                                                 // its pages are still wanted when the movies are full
             if (!vodCats[cid]) { vodCats[cid] = 1; out.series.cats.push({ id: cid, name: ct.name, raw: ct.raw, tag: ct.tag, lang: ct.lang, adult: ct.adult, kind: "series", count: 0 }); }
             var name = s.name || s.o_name || "", t = S.title(name), list = Array.isArray(s.series) ? s.series : [], sn = seasonOf(name);
-            out.series.items.push({
+            out.series.items.push(mk.s({
                 id: src.id + "|v" + s.id, src: src.id, seriesId: s.id, kind: "series", name: name, title: t.title !== name ? t.title : undefined,
-                year: t.year || parseInt(s.year, 10) || 0, poster: img(src, s.screenshot_uri || s.cover_big), cat: cid, rating: parseFloat(s.rating_imdb || s.rating_kinopoisk) || 0,
+                year: t.year || parseInt(s.year, 10) || 0, _yp: !t.year || undefined, poster: img(src, s.screenshot_uri || s.cover_big), cat: cid, rating: parseFloat(s.rating_imdb || s.rating_kinopoisk) || 0,
                 added: Date.parse(String(s.added || "").replace(" ", "T")) / 1000 || 0,
                 eps: list.length ? list.map(function (n) { var e = parseInt(n, 10) || 0; return { id: s.id + "_" + sn + "_" + e, season: sn, episode: e, url: addr(src, "vod", s.cmd, e) }; }) : undefined
-            });
+            }));
         }
         function addMovies(d, ct) {
             d.forEach(function (m) {
                 if (!m || !m.cmd) return;
                 if (m.is_series == 1) { addVodSeries(m, ct); return; }
-                if (out.movies.items.length >= MAX_ITEMS) return;
+                if (fullM()) return;
+                nM++;
                 var name = m.name || m.o_name || "", t = S.title(name);
-                out.movies.items.push({
+                out.movies.items.push(mk.m({
                     id: src.id + "|m" + m.id, src: src.id, sid: m.id, url: addr(src, "vod", m.cmd) + "::m" + encodeURIComponent(m.id), kind: "movie", name: name, title: t.title !== name ? t.title : undefined,
-                    year: t.year || parseInt(m.year, 10) || 0, poster: img(src, m.screenshot_uri || m.cover_big), cat: ct.id, rating: parseFloat(m.rating_imdb || m.rating_kinopoisk) || 0,
+                    year: t.year || parseInt(m.year, 10) || 0, _yp: !t.year || undefined, poster: img(src, m.screenshot_uri || m.cover_big), cat: ct.id, rating: parseFloat(m.rating_imdb || m.rating_kinopoisk) || 0,
                     added: Date.parse(String(m.added || "").replace(" ", "T")) / 1000 || 0, ext: "mp4"
-                });
+                }));
             });
-            progress(T("Loading movies…") + " " + out.movies.items.length);
+            progress(T("Loading movies…") + " " + nM);
         }
         function addSeries(d, ct) {
             d.forEach(function (s) {
-                if (!s || out.series.items.length >= MAX_ITEMS) return;
+                if (!s || fullS()) return;
+                nS++;
                 var name = s.name || s.o_name || "", t = S.title(name);
-                out.series.items.push({
+                out.series.items.push(mk.s({
                     id: src.id + "|s" + s.id, src: src.id, seriesId: s.id, kind: "series", name: name, title: t.title !== name ? t.title : undefined,
-                    year: t.year || parseInt(s.year, 10) || 0, poster: img(src, s.screenshot_uri || s.cover_big), cat: ct.id, rating: parseFloat(s.rating_imdb) || 0,
+                    year: t.year || parseInt(s.year, 10) || 0, _yp: !t.year || undefined, poster: img(src, s.screenshot_uri || s.cover_big), cat: ct.id, rating: parseFloat(s.rating_imdb) || 0,
                     added: Date.parse(String(s.added || "").replace(" ", "T")) / 1000 || 0
-                });
+                }));
             });
-            progress(T("Loading series…") + " " + out.series.items.length);
+            progress(T("Loading series…") + " " + nS);
         }
         function movieParams(ct) { return "type=vod&action=get_ordered_list&category=" + encodeURIComponent(ct.id.split(":").pop()) + "&genre=*&sortby=added&fav=0"; }
         function seriesParams(ct) { return "type=series&action=get_ordered_list&category=" + encodeURIComponent(ct.id.split(":").pop().replace(/^s/, "")) + "&genre=*&sortby=added&fav=0"; }
-        var restM = [], restS = [];
+        var restM = [], restS = [], newM = null, newS = null, sampleChan = null, logoJob = Promise.resolve();
         progress(T("Connecting to {name}…", { name: src.name }));
         /* The session of a few minutes ago when there is one (same portal, same MAC): a new handshake at each refresh
            ended the token a channel or a movie was using, whose requests then made one more, ending this one's (#30:
@@ -291,25 +502,70 @@
             }, function () {});
         }).then(function () {
             progress(T("Loading channels…"));
-            return Promise.all([call(src, "type=itv&action=get_genres"), call(src, "type=itv&action=get_all_channels", 120000)]);
+            return skip.live ? [[], []] : Promise.all([call(src, "type=itv&action=get_genres"), call(src, "type=itv&action=get_all_channels", 120000)]);
         }).then(function (r) {
             out.live.cats = cats(r[0], src.id, "live", "");
-            var list = (r[1] && r[1].data) || (Array.isArray(r[1]) ? r[1] : []), num = 0;
-            list.forEach(function (c) {
-                if (!c || !c.cmd || S.isSeparator(c.name)) return;
+            var list = (r[1] && r[1].data) || (Array.isArray(r[1]) ? r[1] : []), num = 0, seen = {}, guessed = 0;
+            sampleChan = list[0] || null;
+            /* A channel: its link is its cmd, or the first of its cmds (newer portals leave cmd empty and give a list), or
+               the portal's usual form for its id ("ffrt http://localhost/ch/<id>_", which create_link turns into a link).
+               Channels without a cmd were left out, and with them whole categories (#58: English USA, Canada, UK empty
+               while OTT Navigator showed them). gid: the category it was asked for, when asked one category at a time. */
+            function addChan(c, gid) {
+                if (!c || !c.id || S.isSeparator(c.name)) return false;
+                var key = gid && seen[c.id] ? c.id + "|" + gid : c.id;
+                if (seen[key] === 2) return false;
+                var cmd = c.cmd || (c.cmds && c.cmds[0] && (c.cmds[0].url || c.cmds[0].cmd)) || "";
+                if (!cmd) { cmd = "ffrt http://localhost/ch/" + c.id + "_"; guessed++; }
+                seen[c.id] = seen[c.id] || 1; seen[key] = 2;
                 var info = S.channel(c.name);
                 num++;
                 out.live.chans.push({
-                    id: src.id + "|" + c.id, src: src.id, sid: c.id, url: addr(src, "itv", c.cmd), num: parseInt(c.number, 10) || num, name: info.name, raw: c.name !== info.name ? c.name : undefined,
-                    q: info.quality, key: info.key, logo: img(src, c.logo), cat: src.id + ":" + c.tv_genre_id, epg: c.xmltv_id || "", arch: 0
+                    id: src.id + "|" + key, src: src.id, sid: c.id, url: addr(src, "itv", cmd), num: parseInt(c.number, 10) || num, name: info.name, raw: c.name !== info.name ? c.name : undefined,
+                    q: info.quality, key: info.key, logo: chanLogo(src, c.logo || imgField(c)), cat: src.id + ":" + (gid || c.tv_genre_id), epg: c.xmltv_id || "", arch: 0
                 });
+                return true;
+            }
+            list.forEach(function (c) { addChan(c); });
+            /* Categories the list of all channels left empty: asked one at a time, as other players do (some portals leave
+               channels out of that list, or file them under another category). 3 at a time, 40 pages a category, 240 in all. */
+            var have = {};
+            out.live.chans.forEach(function (ch) { have[ch.cat] = 1; });
+            var empty = out.live.cats.filter(function (ct) { return !have[ct.id]; }), pages = 240, filled = 0, t0 = Date.now(), n0 = out.live.chans.length;
+            TV.log("stalker: " + list.length + " channels in the portal's list" + (guessed ? ", " + guessed + " without a link of their own" : "") + "; " + empty.length + " of " + out.live.cats.length + " categories empty");
+            var fill = !empty.length ? Promise.resolve() : eachLimit(empty.slice(0, 60), 3, function (ct) {
+                var gid = ct.id.split(":").pop(), params = "type=itv&action=get_ordered_list&genre=" + encodeURIComponent(gid) + "&force_ch_link_check=&fav=0&sortby=number&hd=0", added = 0;
+                function take(j) { ((j && j.data) || []).forEach(function (c) { if (addChan(c, gid)) added++; }); }
+                if (pages <= 0) return;
+                pages--;
+                return page(src, params, 1).then(function (j) {
+                    take(j);
+                    var total = parseInt(j && j.total_items, 10) || 0, per = parseInt(j && j.max_page_items, 10) || ((j && j.data) || []).length || 14;
+                    var count = Math.min(40, Math.ceil(total / Math.max(1, per))), n = 2;
+                    return (function next() {
+                        if (n > count || pages <= 0) return;
+                        pages--;
+                        return page(src, params, n++).then(take, function () {}).then(next);
+                    })();
+                }, function (e) { TV.log("stalker: " + ct.name + ": " + e.message); }).then(function () { if (added) filled++; });
+            }).then(function () {
+                TV.log("stalker: " + filled + " of " + empty.length + " empty categories filled one by one (" + (out.live.chans.length - n0) + " channels, " + Math.round((Date.now() - t0) / 1000) + " s)");
             });
+            return fill;
+        }).then(function () {
+            // (2.1.2) the logos asked page by page go on while the movies load; the catalog waits for them at its end
+            logoJob = portalLogos(src, out.live.chans, old || prev).then(function () { logoLine(out.live.chans, sampleChan); });
+            if (liveOnly) { out.keptVod = true; return; }
+            if (skip.movies) return;
             progress(T("Loading movies…"));
             return call(src, "type=vod&action=get_categories").then(function (vc) {
                 out.movies.cats = cats(vc, src.id, "movie", "");
+                if (prev) return newPages(src, out.movies.cats, movieParams, addMovies, function (ct) { var g = ct.id.split(":").pop(); return knownIn(ct.id, src.id + ":v" + g); },
+                    function (m) { return src.id + (m.is_series == 1 ? "|v" : "|m") + m.id; }).then(function (r) { newM = r; });
                 return firstPages(src, out.movies.cats, movieParams, addMovies).then(function (r) { restM = r; });
             }).catch(function (e) { TV.log("stalker movies: " + e.message); out.failed.movies = e.message; });
         }).then(function () {
+            if (liveOnly || skip.series) return;
             progress(T("Loading series…"));
             return call(src, "type=series&action=get_categories").then(function (sc) {
                 /* Only the series module's own categories are asked to it. The ones found among the movies were asked
@@ -317,6 +573,8 @@
                    pages more, and then said 429 to everything (1.4.1, #30). */
                 var own = cats(sc, src.id, "series", "s");
                 out.series.cats = own.concat(out.series.cats);                       // before the ones found among the movies
+                if (prev) return newPages(src, own, seriesParams, addSeries, function (ct) { return knownIn(ct.id); }, function (m) { return src.id + "|s" + m.id; })
+                    .then(function (r) { newS = r; });
                 return firstPages(src, own, seriesParams, addSeries).then(function (r) { restS = r; });
             }).catch(function (e) {
                 /* Nothing at all for the series section, even with a new token: a portal without one (its shows are among
@@ -325,17 +583,71 @@
                 TV.log("stalker series: " + e.message); out.failed.series = e.message;
             });
         }).then(function () {
+            if (liveOnly || !prev) return;
+            /* the new titles first, then the ones from before; the categories as the portal gives them now, and the ones
+               made for its series filed among the movies */
+            var nm = (newM ? newM.found : 0), ns = (newS ? newS.found : 0), seen = {};
+            // (2.4.8) only what is new here: js/data.js puts it with the ones from before (loadStalker grown)
+            out.series.cats.forEach(function (c) { seen[c.id] = 1; });
+            prev.series.cats.forEach(function (c) { if (!seen[c.id] && c.id.indexOf(":v") > 0) out.series.cats.push(c); });
+            if (!out.movies.cats.length && prev.movies.cats.length) out.movies.cats = prev.movies.cats;
+            if (!out.series.cats.length && prev.series.cats.length) out.series.cats = prev.series.cats;
+            TV.log("stalker: new titles only, " + (nm + ns) + " new in " + ((newM ? newM.pages : 0) + (newS ? newS.pages : 0)) + " pages (" +
+                   count1(prev.movies) + " movies and " + count1(prev.series) + " series from before)");
+            out.newOnly = true;
+            // (2.4.8, #84) the pages never read before
+            var tail = {}, was = prev.tail || {}, g = function (ct) { return src.id + ":v" + ct.id.split(":").pop(); };
+            Object.keys(was).forEach(function (k) { tail[k] = was[k]; });
+            // the dates of the titles in memory, by category (the pages come the newest first)
+            var dates = null;
+            function datesIn(id) {
+                if (!dates) { dates = {}; [prev.movies.items, prev.series.items].forEach(function (l) { l.forEach(function (x) { (dates[x.cat] = dates[x.cat] || []).push(+x.added || 0); }); }); }
+                return dates[id] || [];
+            }
+            function least(l) { return l.reduce(function (a, b) { return b < a ? b : a; }, Infinity); }
+            function wholeIn(ct) {
+                var a = datesIn(ct.id), b = datesIn(g(ct)), lim;
+                if (!a.length || !b.length) return a.length + b.length;
+                lim = Math.max(least(a), least(b));                      // both kinds are all there down to that day
+                return lim ? a.concat(b).filter(function (d) { return d > lim; }).length : 0;
+            }
+            var restA = tailPages((newM && newM.cats) || [], function (ct) { return countIn(prev.movies, ct.id) + countIn(prev.series, g(ct)); }, wholeIn, was);
+            var restB = tailPages((newS && newS.cats) || [], function (ct) { return countIn(prev.series, ct.id); }, function (ct) { return datesIn(ct.id).length; }, was);
+            dates = null;
+            out.tail = tail;
+            if (!restA.length && !restB.length) return;
+            TV.log("stalker: " + (restA.length + restB.length) + " pages never read before, read now");
+            var all = restA.length + restB.length, got = 0, tick = function () { got++; if (progress.share) progress.share(got / all); };
+            function only(add, idOf, cats2) { var had = {}; return function (d, ct) { var h = had[ct.id] || (had[ct.id] = knownIn.apply(null, cats2(ct))); add(d.filter(function (m) { if (!m || h[idOf(m)]) return false; h[idOf(m)] = 1; return true; }), ct); }; }
+            byCat = null;
+            return restPages(src, restA, only(addMovies, function (m) { return src.id + (m.is_series == 1 ? "|v" : "|m") + m.id; }, function (ct) { return [ct.id, g(ct)]; }), function () { return fullM() && fullS(); }, tick)
+                .then(function () { return restPages(src, restB, only(addSeries, function (m) { return src.id + "|s" + m.id; }, function (ct) { return [ct.id]; }), fullS, tick); })
+                .then(function () {
+                    if (stopped) return;                      // (not marked read: the next refresh goes on)
+                    ((newM && newM.cats) || []).concat((newS && newS.cats) || []).forEach(function (c) { tail[c.ct.id] = c.total; });
+                });
+        }).then(function () {
+            if (liveOnly || prev) return;
             TV.log("stalker: " + out.live.chans.length + " channels, first pages: " + out.movies.items.length + " movies, " + out.series.items.length + " series; " + (restM.length + restS.length) + " pages left");
             if (onFirst && restM.length + restS.length) onFirst(out);
             var all = restM.length + restS.length, got = 0;
             var tick = function () { got++; if (progress.share && all) progress.share(got / all); };
             /* A movie category stops once the movies are full; one that holds series goes on while the series aren't (#30:
                40,000 movies reached early, and every series category, filed among the movies, kept its first 14 shows) */
-            return restPages(src, restM, addMovies, function (r) { return r.ct.hasSeries ? out.series.items.length >= MAX_ITEMS : out.movies.items.length >= MAX_ITEMS; }, tick)
-                .then(function () { return restPages(src, restS, addSeries, function () { return out.series.items.length >= MAX_ITEMS; }, tick); });
+            return restPages(src, restM, addMovies, function (r) { return r.ct.hasSeries ? fullS() : fullM(); }, tick)
+                .then(function () { return restPages(src, restS, addSeries, fullS, tick); });
         }).then(function () {
         }).then(function () {
-            TV.log("stalker: " + out.live.chans.length + " channels, " + out.movies.items.length + " movies, " + out.series.items.length + " series");
+            return logoJob;
+        }).then(function () {
+            TV.log("stalker: " + out.live.chans.length + " channels" + (liveOnly ? " (its channels only: its movies and series stay)" : ", " + nM + " movies, " + nS + " series"));
+            // (2.1.2) the portal's year said for nearly every title (the day it was added): left out (js/data.js dropAddedYear)
+            if (TV.dropAddedYear) [["movies", "stalker movies"], ["series", "stalker series"]].forEach(function (k) {
+                var it = out[k[0]].items, idx = [];
+                for (var i = 0; i < it.length; i++) if (it[i].year && it[i]._yp) idx.push(i);
+                TV.dropAddedYear(it, idx, k[1]);
+                for (var j = 0; j < it.length; j++) if (it[j]._yp) it[j]._yp = undefined;
+            });
             return out;
         });
     }
@@ -539,6 +851,12 @@
         }
         function linkOf(j, c) {
             var link = String((j && j.cmd) || "").replace(/^(ffmpeg|ffrt\d*|auto|rtsp)\s+/i, "").trim();
+            /* (2.0, #83) Some portals give a channel's link with its stream left empty ("live.php?mac=…&stream=&extension=ts"):
+               the channel never started. Its number, from the cmd that was asked ("…/ch/1234_" or "stream=1234"), goes in. */
+            if (m[2] === "itv" && /[?&]stream=(&|$)/i.test(link)) {
+                var sid = /\/ch\/(\d+)/i.exec(String(c || "")) || /[?&](?:stream|ch_id|channel_id)=(\d+)/i.exec(String(c || ""));
+                if (sid) { link = link.replace(/([?&]stream=)(&|$)/i, "$1" + sid[1] + "$2"); TV.log("stalker: the portal's link had no stream: channel " + sid[1] + " put in"); }
+            }
             if (/^(https?|rtsp|rtmp):\/\//i.test(link)) return link;
             // some portals give the link directly in the channel's own cmd
             link = String(c || "").replace(/^(ffmpeg|ffrt\d*|auto)\s+/i, "").trim();
@@ -547,7 +865,7 @@
         function said(j) { try { return j && (j.error || j.msg) ? String(j.error || j.msg).slice(0, 80) : ""; } catch (e) { return ""; } }
         function fail(j) {
             var s = said(j);
-            return new Error((m[2] === "itv" ? T("The portal gave no link for this channel.") : T("The portal gave no link for this video.")) + (s ? " (" + s + ")" : ""));
+            return err((m[2] === "itv" ? T("The portal gave no link for this channel.") : T("The portal gave no link for this video.")) + (s ? " (" + s + ")" : ""), "noLink");
         }
         function shown(x) { try { return JSON.stringify(x).slice(0, 400); } catch (e) { return String(x); } }
         if (m[2] === "vod") {
@@ -567,7 +885,7 @@
                 }, function () {});
                 return filesP.then(function () { return ""; });
             } });
-            return playable(src, ways, fail(null)).catch(function (e) { throw lastAnswer && e && /no link/.test(e.message) ? fail(lastAnswer) : e; });
+            return playable(src, ways, fail(null)).catch(function (e) { throw lastAnswer && e && e.noLink ? fail(lastAnswer) : e; });
         }
         var found = ask(cmd, m[4]).then(function (j) {
             var link = linkOf(j, cmd);
@@ -601,5 +919,6 @@
         });
     }
 
-    TV.stalker = { load: load, seriesInfo: seriesInfo, resolve: resolve, shortEpg: shortEpg, normMac: normMac, normPortal: normPortal, apiCandidates: apiCandidates };
+    TV.stalker = { MODELS: MODELS, modelOf: modelOf, load: load, seriesInfo: seriesInfo, resolve: resolve, shortEpg: shortEpg, normMac: normMac, normPortal: normPortal, apiCandidates: apiCandidates,
+                   logoAlternatives: logoAlternatives };
 })(window);

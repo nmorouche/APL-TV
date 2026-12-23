@@ -4,8 +4,8 @@
 #   1. When the project (Knikt/APL-TV) has published a new version, its main is merged under this
 #      fork's changes.
 #   2. The fork's number goes up (fork/rev.json: 1.1.1 -> 1.1.1.1, 1.1.1.2... then 1.1.2.1), the
-#      version files are generated again (tools/make-build.py) and the project's checks run
-#      (tools/check.py).
+#      version files and the light files the screens download are generated again
+#      (tools/make-build.py, tools/make-update-pack.js) and the project's checks run (tools/check.py).
 #   3. The result is pushed to main: the screens installed from this fork read app/version.json
 #      there and take the update within 6 hours.
 #
@@ -54,6 +54,9 @@ if ! git merge-base --is-ancestor "$UP" HEAD && { [ "$up_ver" != "$base" ] || [ 
     else
         # generated files: the project's, then made again below with this fork's number
         git checkout "$UP" -- app/version.json app/js/build.js
+        # and the light files (app/js/*.min.js): neither side's, they are made again below
+        git rm -r -q -f --ignore-unmatch -- ':(glob)app/js/*.min.js'
+        rm -f app/js/*.min.js
         # workflows: this fork's own stay, since the job's own token may not change workflow files. With a
         # personal token in the secret SYNC_TOKEN, the project's are taken like the rest.
         if [ -z "${HAS_SYNC_TOKEN:-}" ]; then git restore --source=HEAD --staged --worktree -- .github/workflows; fi
@@ -103,7 +106,16 @@ printf '{\n "base": "%s",\n "rev": %s\n}\n' "$new_base" "$new_rev" > fork/rev.js
 say "Publishing $new_base.$new_rev."
 if [ -n "$DRY" ]; then say "(test: stopped before the version files, the checks and the push)"; exit 0; fi
 
+# the version files, then the light files the screens download (the whole ones no longer fit in a screen's storage).
+# esbuild, which makes them, outside the repository: the version the project's web/package-lock.json names
 "$PY" tools/make-build.py
+if [ -z "${APL_MODULES:-}" ]; then
+    work="$(mktemp -d)"
+    esb="$(node -p 'require("./web/package-lock.json").packages["node_modules/esbuild"].version')"
+    npm install --prefix "$work" --no-save --no-audit --no-fund --silent "esbuild@$esb"
+    export APL_MODULES="$work/node_modules"
+fi
+node tools/make-update-pack.js
 "$PY" tools/check.py
 
 git add -A app fork

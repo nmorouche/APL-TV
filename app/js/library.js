@@ -16,7 +16,7 @@
     function firstRow() { return T("Recently Added"); }
     /* The tabs of the media servers: "Plex", "Jellyfin"… (the server's own name when two have the same) */
     function tabs() {
-        var list = D.sources().filter(isMedia), count = {};
+        var list = D.sources().filter(function (s) { return isMedia(s) && D.forProfile(s); }), count = {};        // (2.4) this profile's
         list.forEach(function (s) { count[label(s)] = (count[label(s)] || 0) + 1; });
         return list.map(function (s) { ensure(s.id); return { id: "m-" + s.id, label: count[label(s)] > 1 ? s.name : label(s) }; });
     }
@@ -37,7 +37,7 @@
         function build() {
             root = TV.$("v-m-" + srcId);
             root.innerHTML = "";
-            page = el("div", "home"); heroEl = el("div", "hero"); rowsEl = el("div", "rows");
+            page = el("div", "home" + (TV.NATIVE ? " nat-y nat-page" : "")); heroEl = el("div", "hero"); rowsEl = el("div", "rows");
             page.appendChild(heroEl); page.appendChild(rowsEl);
             root.appendChild(page);
         }
@@ -99,9 +99,11 @@
             clearInterval(heroTimer);
             heroTimer = setInterval(function () {
                 if (!visible || zone !== -1 || featured.length < 2 || TV.topNav() !== TV.shell.screen || TV.shell.focusOn() !== "view") return;
+                if (TV.preview && TV.preview.busy()) return;           // (2.4.2, #154) not over a trailer preview
                 heroIndex = (heroIndex + 1) % featured.length;
                 drawHero(featured[heroIndex]);
                 heroNav.refocus();
+                previewSoon();
             }, 10000);
         }
 
@@ -111,13 +113,24 @@
             if (it.backdrop) TV.bg(it.backdrop);
             else TV.meta.lookup(it).then(function (m) { if (m && m.backdrop && visible && strips[zone] && strips[zone].current() === it) TV.bg(m.backdrop); });
         }, 800);
+        /* (2.4.2, #154) js/preview.js: the title you stay on (the banner's, a row's) plays its trailer in the backdrop */
+        function previewNow() {
+            if (!visible || TV.shell.focusOn() !== "view" || TV.topNav() !== TV.shell.screen) return null;
+            var it = zone === -1 ? featured[heroIndex] : strips[zone] && strips[zone].current();
+            return it ? it.item || it : null;
+        }
+        function previewSoon() {
+            if (!TV.preview) return;
+            var it = previewNow();
+            TV.preview.want("library:" + srcId, it, function () { return previewNow() === it; });
+        }
         function addRow(title, items, kind, opts) {
             if (!items.length) return;
             opts = opts || {};
             var s = new TV.Strip({
                 title: title, sub: opts.sub, items: items, kind: kind, height: kind === "poster" ? 440 : 300,
                 make: opts.make || function (it) { return TV.card.poster(it); },
-                onFocus: function (i, it) { bgSoon(it.item || it); }
+                onFocus: function (i, it) { bgSoon(it.item || it); previewSoon(); }
             });
             s.kindOf = kind;
             strips.push(s);
@@ -147,13 +160,12 @@
             heroEl.style.display = ""; rowsEl.style.paddingTop = "0";
             drawHero(featured[heroIndex]);
             addRow(T("Continue Watching"), D.continueWatching().filter(mine), "wide", {
-                make: function (x) {
-                    var r = x.resume, sub = r.upNext ? T("Up Next") + " · " + (r.epLabel || "") : (r.epLabel || (r.dur ? T("{n} min left", { n: Math.max(1, Math.round((r.dur - r.pos) / 60)) }) : ""));
-                    return TV.card.wide(x.item, { sub: sub, progress: r.upNext ? 0 : (r.dur ? r.pos / r.dur : 0) });
-                }
+                height: TV.pref("cwCards") === "poster" ? 440 : 0, make: TV.pref("cwCards") === "poster" ? TV.card.resumePoster : TV.card.resume
             });
-            addRow(firstRow(s), all.slice(0, 30), "poster");
-            L.forEach(function (l) { addRow(l.cat.name, l.items.slice(0, 400), "poster", { sub: l.kind === "movies" ? T("{n} movies", { n: l.items.length }) : T("{n} series", { n: l.items.length }) }); });
+            // (2.4) Hide Watched of Movies or Series (their Sort menu): here too
+            function unseen(x) { return !(x && (x.kind === "movie" || x.kind === "series") && TV.pref((x.kind === "movie" ? "movies" : "series") + "HideWatched") && D.watched(x)); }
+            addRow(firstRow(s), all.filter(unseen).slice(0, 30), "poster");
+            L.forEach(function (l) { addRow(l.cat.name, l.items.filter(unseen).slice(0, 400), "poster", { sub: l.kind === "movies" ? T("{n} movies", { n: l.items.length }) : T("{n} series", { n: l.items.length }) }); });
             addRow(T("My List"), D.itemsIn("movies", "mylist").concat(D.itemsIn("series", "mylist")).filter(mine), "poster");
             if (zone >= strips.length) zone = strips.length - 1;
             if (!featured.length && zone === -1) zone = 0;
@@ -174,6 +186,7 @@
             strips.forEach(function (s, i) { s.setActive(active && i === zone); });
             if (heroNav) { if (active && zone === -1) heroNav.refocus(); else heroNav.blur(); }
             scrollTo();
+            previewSoon();
             if (zone === -1 && featured[heroIndex] && visible) TV.bg(featured[heroIndex].backdrop || "");
         }
         function activate(it) {
@@ -187,8 +200,9 @@
                 // this server's Continue Watching, as other devices left it (Jellyfin and Emby)
                 if (TV.media && TV.media.fresh) TV.media.fresh(srcId);
             },
-            hide: function () { visible = false; clearInterval(heroTimer); document.body.classList.remove("in-rows"); },
+            hide: function () { visible = false; clearInterval(heroTimer); if (TV.preview) TV.preview.leave("library:" + srcId); document.body.classList.remove("in-rows"); },
             enter: function () { paint(true); },
+            pointAt: function (el) { return TV.pointStrips(strips, el, function (i) { if (zone !== i) { zone = i; paint(true); } }); },   // (2.1) js/ui.js
             blur: function () { if (featured.length) zone = -1; paint(false); },
             key: function (code) {
                 var K = TV.KEY;
@@ -207,7 +221,7 @@
             canHold: function () { return zone >= 0 && !!strips[zone] && !!strips[zone].current(); },
             longOk: function () {
                 var it = strips[zone] && strips[zone].current();
-                if (it) TV.titleMenu(it.item || it, function () { dirty = true; if (visible) { render(); paint(); } }, { continueRow: !!it.item });
+                if (it) TV.titleMenu(it.item || it, function () { dirty = true; if (visible) { render(); paint(); } }, { continueRow: !!it.item, resume: it.resume });
             }
         };
         D.onChange(function () { dirty = true; if (visible && TV.topNav() === TV.shell.screen) { var z = zone; render(); zone = Math.min(z, strips.length - 1); paint(); } });

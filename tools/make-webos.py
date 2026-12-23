@@ -44,6 +44,10 @@ def skip(rel):
         return True
     if rel in ("js/keys.local.js", "js/dev.local.js", "js/keys.example.js"):
         return True
+    # (2.5) never on a TV: the Video Store in 3D and its scene, 3d/ (it shows the simple one, js/store3d.js), and the files only phones and
+    # computers load (tools/make-build.py PHONE_ONLY)
+    if rel in ("js/store3d.room.js", "js/downloads.js") or rel.startswith("3d/"):
+        return True
     # SF Pro (Apple's license) and the sounds stay out; Inter Display (free, fonts/Inter-OFL.txt) goes everywhere
     if release and ((rel.startswith("fonts/") and rel.lower().endswith((".otf", ".ttf"))) or (rel.startswith("sounds/") and not rel.endswith((".css", ".md", ".txt")))):
         return True
@@ -77,16 +81,10 @@ if dev and os.path.exists(dev_src):
 else:
     open(os.path.join(app_dir, "js", "dev.local.js"), "w", encoding="utf-8", newline="\n").write("/* release build */\n")
 
-# Icons: 80 x 80 and 130 x 130 (LG's sizes), from the 512 x 512 one
-from PIL import Image
-icon = Image.open(os.path.join(A, "icon.png")).convert("RGBA")
-icon.resize((80, 80), Image.LANCZOS).save(os.path.join(app_dir, "icon.png"))
-icon.resize((130, 130), Image.LANCZOS).save(os.path.join(app_dir, "largeIcon.png"))
-# Splash: the logo on black, as the app's own start screen
-splash = Image.new("RGB", (1920, 1080), (0, 0, 0))
-logo = icon.resize((300, 300), Image.LANCZOS)
-splash.paste(logo, ((1920 - 300) // 2, (1080 - 300) // 2), logo)
-splash.save(os.path.join(app_dir, "splash.png"))
+# Icons (80 and 130, LG's sizes, one flat black: the tile around them has the same, iconColor) and the start picture,
+# the same as the app's own start screen: drawn at their size by tools/make-icons.py
+for f in ("icon.png", "largeIcon.png", "splash.png"):
+    shutil.copy2(os.path.join(ROOT, "brand", "lg", f), os.path.join(app_dir, f))
 
 appinfo = {
     "id": APP_ID,
@@ -97,6 +95,7 @@ appinfo = {
     "title": "APL TV",
     "icon": "icon.png",
     "largeIcon": "largeIcon.png",
+    "iconColor": "#111114",
     "splashBackground": "splash.png",
     "bgColor": "#000000",
     "resolution": "1920x1080",
