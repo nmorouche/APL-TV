@@ -1,7 +1,7 @@
 /* ============================================================
    lang-fork.js: the texts of this fork's additions (FORK.md), in French,
-   Polish, Spanish and Italian, added to the project's tables
-   (js/lang-fr.js, lang-pl.js, lang-es.js, lang-it.js) once they are loaded. In a file of their own: the
+   Polish, Spanish, Italian and Portuguese, added to the project's tables
+   (js/lang-fr.js, lang-pl.js, lang-es.js, lang-it.js, lang-pt.js) once they are loaded. In a file of their own: the
    project adds its translations at the top and at the end of its tables,
    where lines of this fork would conflict at every other version.
    Each key is the English text exactly as written in the code. A text
@@ -120,5 +120,31 @@
         "◀ List or Grid": "◀ Elenco o griglia",
         "Back: List or Grid": "Indietro: elenco o griglia",
         "Channels and Programmes": "Canali e programmi"
+    });
+
+    add(global.TV_LANG_PT, {
+        "Trailer": "Trailer",
+        "OK pause · ◀ ▶ 10 s · Back to the title": "OK pausa · ◀ ▶ 10 s · Voltar à ficha",
+        "Replay: 1 day": "Replay: 1 dia",
+        "Replay: {n} days": "Replay: {n} dias",
+        "{n} min": "{n} min",
+        "▶ Programmes and replay": "▶ Programas e replay",
+        "▶ Programmes": "▶ Programas",
+        "OK: watch the replay": "OK: ver o replay",
+        "OK: watch live  ·  Hold OK: start over": "OK: ver ao vivo  ·  Segure OK: desde o início",
+        "OK: watch live": "OK: ver ao vivo",
+        "Rating and cast: add your TMDB key in Settings.": "Nota e elenco: adicione sua chave TMDB em Configurações.",
+        "Watch Live": "Ver ao vivo",
+        "Rewind": "Voltar atrás",
+        "This replay is not available right now.": "Este replay não está disponível no momento.",
+        "Your provider may not keep this moment. Try another programme, or try again later.": "Seu provedor pode não guardar este momento. Tente outro programa ou tente de novo mais tarde.",
+        "List": "Lista",
+        "Grid": "Grade",
+        "List View": "Visualização em lista",
+        "Grid View": "Visualização em grade",
+        "▲▼ List or Grid  ·  OK: open  ·  Back: close": "▲▼ Lista ou grade  ·  OK: abrir  ·  Voltar: fechar",
+        "◀ List or Grid": "◀ Lista ou grade",
+        "Back: List or Grid": "Voltar: lista ou grade",
+        "Channels and Programmes": "Canais e programas"
     });
 })(window);
