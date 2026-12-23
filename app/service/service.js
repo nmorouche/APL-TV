@@ -80,7 +80,7 @@ var svcCopy = (function () {
     var fs0 = require("fs"), mf = SVC_DIR + "/meta.json", meta = null;
     try { meta = JSON.parse(fs0.readFileSync(mf, "utf8")); } catch (e) { return null; }
     try {
-        if (!meta.version || meta.bad || vcmp(meta.version, "2.5.3") <= 0) return null;    // the installed version (VERSION below)
+        if (!meta.version || meta.bad || vcmp(meta.version, "2.5.6") <= 0) return null;    // the installed version (VERSION below)
         if ((meta.tries || 0) >= 2) { meta.bad = "did not start twice"; fs0.writeFileSync(mf, JSON.stringify(meta)); return null; }
         meta.tries = (meta.tries || 0) + 1;
         fs0.writeFileSync(mf, JSON.stringify(meta));
@@ -121,7 +121,7 @@ function reqOpts(target, more) {
     return o;
 }
 
-var PORT = 8765, VERSION = "2.5.3";
+var PORT = 8765, VERSION = "2.5.6";
 var IDLE_MS = 15 * 60 * 1000, SESSION_MS = 20 * 60 * 1000;
 var UA = "APL TV/" + VERSION + " (" + (global.APLTV_PLATFORM || "Tizen") + ")";
 
@@ -2734,10 +2734,20 @@ function recOpen(job, target, hops, insecure) {
     } catch (e) { recRetry(job, e.message); }
 }
 // cut while recording: opened again until the end (every 5 s, then 30 s after 10 tries); what was written stays
+// (2.5.6) a name the provider doesn't let in: refused, or its connection cut (core.js cut)
+function uaCut(why) { return /reset|hang up|end of (stream|file)|EPIPE/i.test(why); }
+function uaRefused(why) { return /^HTTP 4\d\d$/.test(why) && !/^HTTP 4(29|58)$/.test(why); }
 function recRetry(job, why) {
     if (job.stopped) return;
+    if (job.shift) { tsFail(job.shift, why); return; }
     job.okSince = 0;
     job.r.err = why;
+    if (!job.r.bytes && !job.r.ua && (uaRefused(why) || uaCut(why))) {             // (2.5.6) as tsFail: a name the provider lets in
+        job.r.ua = VLC_UA;
+        log("recording " + job.r.id + ": " + why + ", asked again as VLC");
+        recGo(job);
+        return;
+    }
     // (2.4) a panel that gives no MPEG-TS (an Xtream link asked in .ts, made from its HLS one): its HLS address, when
     // nothing was written yet and the answer said no (not a busy account: 429, 458)
     if (!job.r.bytes && job.r.alt && !job.alt && /^HTTP 4\d\d$/.test(why) && !/^HTTP 4(29|58)$/.test(why)) {
@@ -2751,6 +2761,7 @@ function recRetry(job, why) {
     setTimeout(function () { if (!job.stopped && rec.live[job.r.id] === job) recGo(job); }, wait);
 }
 function recEnd(r, why) {
+    if (r.shift) { tsEnd(r.shift, why); return; }                 // (2.5.6) not a recording: a channel kept by the timeshift
     var job = rec.live[r.id];
     clearTimeout(rec.timers[r.id]); delete rec.timers[r.id];
     if (job) {
@@ -2905,8 +2916,8 @@ function hlsParse(text, base) {
     return p;
 }
 // the picture to record: the best up to 1080p (the smallest above when there is none), the same one at each reading
-function hlsPick(vars, want) {
-    var i, best = null, ok = vars.filter(function (v) { return !v.h || v.h <= HLS_MAX_H; });
+function hlsPick(vars, want, most) {
+    var i, best = null, ok = vars.filter(function (v) { return !v.h || v.h <= most; });
     if (want) for (i = 0; i < vars.length; i++) if (vars[i].bw === want.bw && vars[i].h === want.h) return vars[i];
     (ok.length ? ok : vars).forEach(function (v) {
         if (!best || (ok.length ? v.bw > best.bw : v.h < best.h || (v.h === best.h && v.bw > best.bw))) best = v;
@@ -3036,6 +3047,7 @@ function mp4Piece(job) {
 function recExt(job, ext) {
     var fs = require("fs"), r = job.r;
     if ((r.ext || "ts") === ext) return true;
+    if (job.shift) return false;                                   // the timeshift is one MPEG-TS stream
     if (r.bytes) return false;
     try { fs.closeSync(job.fd); } catch (e) {}
     try { fs.unlinkSync(recFile(r)); } catch (e) {}
@@ -3047,6 +3059,7 @@ function recExt(job, ext) {
 /* The HLS recorder writes at known places (r+): a piece cut on the way is taken off the file again. Windows too, where a
    file opened to append can't be cut (a piece asked again was in the file twice) */
 function recRw(job) {
+    if (job.shift) return true;
     var fs = require("fs");
     try { if (job.fd !== null) fs.closeSync(job.fd); } catch (e) {}
     job.fd = null;
@@ -3090,6 +3103,8 @@ function hlsLoad(job) {
 // the playlist could not be read: again in 2, 4, 8, 16, then every 30 s, until the end
 function hlsLater(job, why) {
     var h = job.hls, wait = Math.min(30000, 1000 * Math.pow(2, Math.min(5, ++h.fails)));
+    if (job.shift && job.shift.onFirst) { tsFail(job.shift, why); return; }
+    if (job.shift && h.fails > 7) { tsEnd(job.shift, why); return; }                              // about 2 minutes without its playlist
     job.r.err = why;
     if (h.fails === 1 || h.fails % 10 === 0) log("recording " + job.r.id + ": " + why + ", the playlist again in " + wait / 1000 + " s");
     clearTimeout(job.timer);
@@ -3099,7 +3114,7 @@ function hlsGot(job, url, text, final, t0) {
     var h = job.hls, r = job.r, p = hlsParse(text, final);
     if (!p) { hlsLater(job, "not a playlist"); return; }
     if (p.master) {
-        var v = hlsPick(p.vars, h.want);
+        var v = hlsPick(p.vars, h.want, job.shift ? 2160 : HLS_MAX_H);
         if (!v) { hlsLater(job, "no picture in the playlist"); return; }
         if (!h.want) log("recording " + r.id + ": " + p.vars.length + " pictures, " + (v.h ? v.h + "p at " : "") + Math.round(v.bw / 1000) + " kb/s chosen");
         h.want = { bw: v.bw, h: v.h };
@@ -3117,7 +3132,7 @@ function hlsGot(job, url, text, final, t0) {
     if (segs.some(function (s) { return s.key && s.key.m === "DRM"; })) { recEnd(r, "drm"); return; }
     var kind = segs[segs.length - 1].map ? "mp4" : "ts";
     if (h.kind !== kind) {
-        if (!recExt(job, kind)) { recEnd(r, h.kind ? "format" : "disk"); return; }
+        if (!recExt(job, kind)) { recEnd(r, h.kind || job.shift ? "format" : "disk"); return; }
         h.kind = kind;
         h.mapId = ""; h.mapBuf = null;
         if (kind === "mp4" && h.apart) { recEnd(r, "audio"); return; }
@@ -3137,7 +3152,11 @@ function hlsGot(job, url, text, final, t0) {
         while (from < segs.length && segs[from].seq < h.next) from++;
     }
     var todo = segs.slice(from);
-    hlsWrite(job, todo, 0, 0, function () { hlsNext(job, p, t0, todo.length > 0); });
+    hlsWrite(job, todo, 0, 0, function () {
+        // (2.5.6) the timeshift: none of its first pieces could be read, the channel plays without it
+        if (job.shift && job.shift.onFirst && todo.length) { tsFail(job.shift, job.r.err || "no piece"); return; }
+        hlsNext(job, p, t0, todo.length > 0);
+    });
 }
 // the next reading: a target duration after the last one when it brought new pieces, half of it when not (RFC 8216 6.3.4)
 function hlsNext(job, p, t0, changed) {
@@ -3156,7 +3175,7 @@ function hlsWrite(job, todo, i, tries, done) {
         if (job.stopped) return;
         if (err && err.end) { recEnd(r, err.end); return; }
         if (err && err.disk) { recEnd(r, "disk: " + err.message); return; }
-        if (err && err.status !== 404 && err.status !== 410 && tries < 3) {
+        if (err && err.status !== 404 && err.status !== 410 && tries < (job.shift && job.shift.onFirst ? 1 : 3)) {
             clearTimeout(job.timer);
             job.timer = setTimeout(function () { hlsWrite(job, todo, i, tries + 1, done); }, 1000 * (tries + 1));
             return;
@@ -3197,6 +3216,7 @@ function hlsDecrypt(key, iv, buf) {
 }
 function recWrite(job, buf) {
     if (job.stopped || !buf.length) return;
+    if (job.shift) { job.hold.push(buf); job.size += buf.length; return; }
     try { require("fs").writeSync(job.fd, buf, 0, buf.length, job.size); } catch (e) { e.disk = true; throw e; }
     job.size += buf.length; job.r.bytes = (job.r.bytes || 0) + buf.length;
 }
@@ -3273,6 +3293,7 @@ function hlsPiece(job, s, key, cb) {
     function undo() {
         h.tsMax = keep[0]; h.tsOff = keep[1]; h.pcrLast = keep[2];
         if (job.stopped || job.size === at) return;
+        if (job.shift) { job.hold = []; job.size = at; return; }
         try { require("fs").ftruncateSync(job.fd, at); } catch (e) {}
         job.r.bytes = Math.max(0, (job.r.bytes || 0) - (job.size - at)); job.size = at;
     }
@@ -3287,6 +3308,7 @@ function hlsPiece(job, s, key, cb) {
                 h.probe = true;
                 if (!tsHasSound(tsTypes(Buffer.concat(probe)))) { undo(); cb(hlsErr("sound apart", "audio")); return; }
             }
+            if (job.shift) tsPiece(job);
             if (!ts && h.pieceStart !== undefined) h.nextT = h.pieceStart + (s.dur || h.td || 6);
             if (!ts && h.frags) { h.frags.push([h.pieceMoof !== null ? h.pieceMoof : at, h.pieceT, s.dur || 0]); hlsIndex(job, false); }
             cb(null);
@@ -3392,7 +3414,12 @@ function hlsIndex(job, force) {
    The app asks for it (POST /ts/start, local only): the service then reads the channel (MPEG-TS) itself, in pieces
    of about 4 s kept in files (60 min or 400 MB at most, the oldest go first), and the player reads it back from
    here: /ts/stream.ts?t=<time> starts at the piece of that moment and follows the channel as it comes. One channel
-   at a time: the provider sees one connection, the service's. */
+   at a time: the provider sees one connection, the service's.
+   (2.5.6, Reddit) "not working at all on one of my providers": it asked with this service's own User-Agent (a provider
+   that lets in only the players it knows said no, the player and the recordings send the playlist's), and it kept
+   MPEG-TS only. An HLS channel (its address, or what it answers) is now read by the recorder's own HLS reader (hlsStart),
+   its pieces written here one after the other: r.job, a recording without a file (job.shift). fMP4, DRM and a sound
+   sent apart can't be: the channel then plays directly, as before. */
 var TS_DIR = (global.APLTV_TMP || "/tmp") + "/apltv-ts", TS_SEG_MS = 4000, TS_MAX_MS = 60 * 60 * 1000, TS_MAX_BYTES = global.APLTV_TS_MAX || 400 * 1024 * 1024;
 var tsRec = null;             // { id, url, segs: [{ n, t, bytes, file, done }], total, rq, res, err, waiters, retries, started }
 function tsFile(n) { return TS_DIR + "/s" + n + ".ts"; }
@@ -3402,7 +3429,45 @@ function tsStop() {
     if (!r) return;
     r.stopped = true;
     try { if (r.rq) r.rq.destroy(); } catch (e) {}
+    tsJobStop(r);
     r.segs.forEach(function (sg) { try { require("fs").unlinkSync(sg.file); } catch (e) {} });
+    tsWake(r);
+}
+// the HLS reader of a kept channel: let go
+function tsJobStop(r) {
+    var j = r.job;
+    r.job = null;
+    if (!j) return;
+    j.stopped = true; j.hold = [];
+    clearTimeout(j.timer);
+    try { if (j.rq) j.rq.destroy(); } catch (e) {}
+}
+function tsJob(r) {
+    tsJobStop(r);
+    var u = r.useAlt ? r.alt : r.url;
+    return r.job = { shift: r, hold: [], size: 0, stopped: false, rq: null, fd: null, r: { id: "timeshift", ch: "", url: u, ua: r.ua, bytes: 0, shift: r } };
+}
+// its address read: HLS with the recorder's reader, MPEG-TS as it comes
+function tsGo(r) {
+    var u = r.useAlt ? r.alt : r.url;
+    if (hlsIs(u)) hlsStart(tsJob(r), u, null, u); else tsOpen(r, u, 0, false);
+}
+// a whole HLS piece (its times already going on from the last one): kept
+function tsPiece(job) {
+    var b = Buffer.concat(job.hold);
+    job.hold = [];
+    if (job.stopped || !b.length) return;
+    job.shift.live = true; job.shift.err = "";
+    tsWrite(job.shift, b);
+}
+// it can't be kept (any more): what is kept is read to its end
+function tsEnd(r, why) {
+    if (r.stopped) return;
+    tsJobStop(r);
+    r.live = false;
+    if (r.onFirst) { var f = r.onFirst; r.onFirst = null; f(new Error(why)); return; }
+    r.err = why;
+    log("timeshift: gave up (" + why + ")");
     tsWake(r);
 }
 function tsWake(r) { var w = r.waiters; r.waiters = []; w.forEach(function (f) { try { f(); } catch (e) {} }); }
@@ -3410,7 +3475,7 @@ function tsOpen(r, target, hops, insecure) {
     var lib = /^https:/i.test(target) ? https : http;
     var rq;
     try {
-        rq = lib.get(reqOpts(target, { headers: { "User-Agent": UA, "Accept": "*/*", "Connection": "keep-alive" }, rejectUnauthorized: !insecure }), function (res) {
+        rq = lib.get(reqOpts(target, { headers: { "User-Agent": r.ua || UA, "Accept": "*/*", "Connection": "keep-alive" }, rejectUnauthorized: !insecure }), function (res) {
             if (!insecure) tlsVerified(target);
             if (r.stopped) { res.destroy(); return; }
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && hops < 6) {
@@ -3421,15 +3486,29 @@ function tsOpen(r, target, hops, insecure) {
                 return;
             }
             if (res.statusCode !== 200) { res.resume(); tsFail(r, "HTTP " + res.statusCode); return; }
+            // (2.5.6) an address that answers an HLS playlist (said by its type, or by its first bytes): kept as HLS
+            if (/mpegurl/i.test(String(res.headers["content-type"] || ""))) { recPlaylist(tsJob(r), res, target, null); return; }
             r.err = ""; r.live = true;
-            var rest = null, synced = false;
+            var rest = null, synced = false, first = true;
             res.on("data", function (c) {
                 if (r.stopped) return;
+                if (first) {
+                    first = false;
+                    if (c.slice(0, 7).toString("ascii") === "#EXTM3U") {
+                        ["data", "end", "error"].forEach(function (k) { res.removeAllListeners(k); });
+                        recPlaylist(tsJob(r), res, target, c);
+                        return;
+                    }
+                }
                 if (rest) { c = Buffer.concat([rest, c]); rest = null; }
                 if (!synced) {                                     // start on a packet (0x47 every 188 bytes)
                     var k = 0;
                     while (k + 376 < c.length && !(c[k] === 0x47 && c[k + 188] === 0x47 && c[k + 376] === 0x47)) k++;
-                    if (k + 376 >= c.length) { rest = c; return; }
+                    if (k + 376 >= c.length) {
+                        // not a stream it can keep (a page, another format): said, not waited for
+                        if (c.length > 262144 && r.onFirst) { tsEnd(r, "not MPEG-TS"); res.destroy(); return; }
+                        rest = c; return;
+                    }
                     c = c.slice(k); synced = true;
                 }
                 var whole = c.length - (c.length % 188);
@@ -3438,7 +3517,6 @@ function tsOpen(r, target, hops, insecure) {
             });
             res.on("end", function () { if (!r.stopped) tsFail(r, "the channel stopped"); });
             res.on("error", function (e) { if (!r.stopped) tsFail(r, e.message); });
-            if (r.onFirst) { var f = r.onFirst; r.onFirst = null; f(null); }
         });
         rq.on("error", function (e) {
             if (r.stopped) return;
@@ -3450,12 +3528,30 @@ function tsOpen(r, target, hops, insecure) {
     } catch (e) { tsFail(r, e.message); }
 }
 function tsFail(r, why) {
+    if (r.stopped) return;
+    tsJobStop(r);
     r.live = false;
+    /* (2.5.6) refused, and no name known for that server: as VLC, which providers let in (the player may play it with the
+       TV's own name, and this service's is another one). Not a busy account: 429, 458 */
+    if (r.onFirst && !r.ua && (uaRefused(why) || uaCut(why))) {
+        r.ua = VLC_UA;
+        log("timeshift: " + why + ", asked again as VLC");
+        tsGo(r);
+        return;
+    }
+    // a panel that gives no MPEG-TS: the HLS address its .ts was made from, as recRetry
+    if (r.onFirst && r.alt && !r.useAlt && uaRefused(why)) {
+        r.useAlt = true;
+        log("timeshift: " + why + " for MPEG-TS, its HLS address tried");
+        tsGo(r);
+        return;
+    }
     if (r.onFirst) { var f = r.onFirst; r.onFirst = null; f(new Error(why)); return; }
     // cut while it played: opened again (5 times at most, 2 s apart); what was kept stays
     if (++r.retries > 5) { r.err = why; log("timeshift: gave up (" + why + ")"); tsWake(r); return; }
     log("timeshift: " + why + ", reconnecting");
-    setTimeout(function () { if (tsRec === r) tsOpen(r, r.url, 0, false); }, 2000);
+    clearTimeout(r.again);
+    r.again = setTimeout(function () { if (tsRec === r) tsGo(r); }, 2000);
 }
 function tsWrite(r, buf) {
     var fs = require("fs"), now = Date.now(), cur = r.segs[r.segs.length - 1];
@@ -3474,6 +3570,8 @@ function tsWrite(r, buf) {
         try { fs.appendFileSync(cur.file, buf); } catch (e2) { tsFail(r, "disk: " + e2.message); return; }
     }
     cur.bytes += buf.length; r.total += buf.length;
+    // kept from here: the app's player can read it (2.5.6: with something in it, no longer at the server's first word)
+    if (r.onFirst) { var f = r.onFirst; r.onFirst = null; f(null); }
     if (r.retries && now - r.started > 60000) r.retries = 0;
     // the oldest pieces go: 60 min, or 400 MB
     while (r.segs.length > 2 && (r.total > r.max || now - r.segs[0].t > TS_MAX_MS)) {
@@ -3483,21 +3581,23 @@ function tsWrite(r, buf) {
     }
     tsWake(r);
 }
-/* most: (2.4.7) at most that many bytes kept (automatic timeshift keeps every channel watched: less than a pause you ask for) */
-function tsStart(url, most, cb) {
+/* most: (2.4.7) at most that many bytes kept (automatic timeshift keeps every channel watched: less than a pause you ask for)
+   (2.5.6) ua: the User-Agent the player sends that server; alt: the HLS address an Xtream .ts was made from */
+function tsStart(url, most, ua, alt, cb) {
     tsStop();
     var fs = require("fs");
     try { fs.mkdirSync(TS_DIR, { recursive: true }); } catch (e) { try { fs.mkdirSync(TS_DIR); } catch (x) {} }   // Node 8: no recursive
     try { fs.readdirSync(TS_DIR).forEach(function (f) { try { fs.unlinkSync(TS_DIR + "/" + f); } catch (e) {} }); } catch (e) {}
-    var r = tsRec = { id: newToken(), url: url, segs: [], next: 0, total: 0, max: most > 0 ? Math.min(TS_MAX_BYTES, Math.max(20 * 1024 * 1024, most)) : TS_MAX_BYTES, waiters: [], retries: 0, started: Date.now(), err: "", live: false };
+    var r = tsRec = { id: newToken(), url: url, segs: [], next: 0, total: 0, max: most > 0 ? Math.min(TS_MAX_BYTES, Math.max(20 * 1024 * 1024, most)) : TS_MAX_BYTES, waiters: [], retries: 0, started: Date.now(), err: "", live: false,
+                      ua: ua, alt: alt, useAlt: false, job: null, stopped: false };
     var done = false;
     r.onFirst = function (err) { if (done) return; done = true; clearTimeout(t); if (err) { if (tsRec === r) tsStop(); cb(err); } else cb(null, r); };
     var t = setTimeout(function () { if (r.onFirst) r.onFirst(new Error("timeout")); }, 20000);
     log("timeshift: recording " + redact(url).replace(/^(https?:\/\/[^\/]+).*$/, "$1/…"));
-    tsOpen(r, url, 0, false);
+    tsGo(r);
 }
 function tsInfo(r) {
-    return { id: r.id, live: r.live, err: r.err, max: r.max, from: r.segs.length ? r.segs[0].t : 0, to: Date.now(), bytes: r.total, segs: r.segs.map(function (sg) { return sg.t; }) };
+    return { id: r.id, hls: 1, live: r.live, err: r.err, max: r.max, from: r.segs.length ? r.segs[0].t : 0, to: Date.now(), bytes: r.total, segs: r.segs.map(function (sg) { return sg.t; }) };
 }
 /* The buffer from the piece of that moment, then the channel as it comes, until the player closes */
 function tsStream(req, res, t) {
@@ -4516,6 +4616,9 @@ function phoneCss() {
 }
 /* The phone page in Polish, keyed by its English texts (the French is written next to each one below) */
 var PHONE_PL = {
+    "Or choose a file on this phone": "Albo wybierz plik na tym telefonie",
+    "This file is too big (40 MB at most).": "Ten plik jest za du\u017cy (najwy\u017cej 40 MB).",
+    "This file is not an M3U playlist.": "Ten plik nie jest playlist\u0105 M3U.",
     "This code has expired": "Ten kod wygasł",
     "On the screen, open APL TV › Settings › Add a playlist › From your phone, then scan the new code.": "Na ekranie otwórz APL TV › Ustawienia › Dodaj playlistę › Z telefonu, a potem zeskanuj nowy kod.",
     "Send your playlist to the screen. It goes straight to it on your Wi-Fi, through no other website.": "Wyślij playlistę na ekran. Trafi na niego bezpośrednio przez Twoją sieć Wi-Fi, bez pośrednictwa żadnej strony internetowej.",
@@ -4561,6 +4664,9 @@ var PHONE_PL = {
 };
 /* The phone page in Italian, keyed by its English texts */
 var PHONE_IT = {
+    "Or choose a file on this phone": "Oppure scegli un file su questo telefono",
+    "This file is too big (40 MB at most).": "Questo file \u00e8 troppo grande (massimo 40 MB).",
+    "This file is not an M3U playlist.": "Questo file non \u00e8 una playlist M3U.",
     "This code has expired": "Questo codice è scaduto",
     "On the screen, open APL TV › Settings › Add a playlist › From your phone, then scan the new code.": "Sullo schermo, apri APL TV › Impostazioni › Aggiungi una playlist › Dal telefono, poi inquadra il nuovo codice.",
     "Send your playlist to the screen. It goes straight to it on your Wi-Fi, through no other website.": "Invia la tua playlist allo schermo. Arriva direttamente attraverso il tuo Wi-Fi, senza passare da nessun altro sito.",
@@ -4607,6 +4713,9 @@ var PHONE_IT = {
 };
 /* The phone page in Portuguese (Brazil), keyed by its English texts */
 var PHONE_PT = {
+    "Or choose a file on this phone": "Ou escolha um arquivo neste celular",
+    "This file is too big (40 MB at most).": "Este arquivo \u00e9 grande demais (m\u00e1ximo de 40 MB).",
+    "This file is not an M3U playlist.": "Este arquivo n\u00e3o \u00e9 uma playlist M3U.",
     "This code has expired": "Este código expirou",
     "On the screen, open APL TV › Settings › Add a playlist › From your phone, then scan the new code.": "Na tela, abra APL TV › Configurações › Adicionar uma playlist › Pelo celular e escaneie o novo código.",
     "Send your playlist to the screen. It goes straight to it on your Wi-Fi, through no other website.": "Envie sua playlist para a tela. Ela vai direto pelo seu Wi-Fi, sem passar por nenhum outro site.",
@@ -4653,6 +4762,9 @@ var PHONE_PT = {
 };
 /* The phone page in German, keyed by its English texts */
 var PHONE_DE = {
+    "Or choose a file on this phone": "Oder w\u00e4hle eine Datei auf diesem Handy",
+    "This file is too big (40 MB at most).": "Diese Datei ist zu gro\u00df (h\u00f6chstens 40 MB).",
+    "This file is not an M3U playlist.": "Diese Datei ist keine M3U-Playlist.",
     "This code has expired": "Dieser Code ist abgelaufen",
     "On the screen, open APL TV › Settings › Add a playlist › From your phone, then scan the new code.": "Öffne auf dem Bildschirm APL TV › Einstellungen › Playlist hinzufügen › Vom Handy und scann dann den neuen Code.",
     "Send your playlist to the screen. It goes straight to it on your Wi-Fi, through no other website.": "Schick deine Playlist an den Bildschirm. Sie geht direkt über dein WLAN dorthin und nicht über eine andere Website.",
@@ -4699,6 +4811,9 @@ var PHONE_DE = {
 };
 /* The phone page in Turkish, keyed by its English texts */
 var PHONE_TR = {
+    "Or choose a file on this phone": "Ya da bu telefondan bir dosya se\u00e7in",
+    "This file is too big (40 MB at most).": "Bu dosya \u00e7ok b\u00fcy\u00fck (en fazla 40 MB).",
+    "This file is not an M3U playlist.": "Bu dosya bir M3U listesi de\u011fil.",
     "This code has expired": "Bu kodun s\u00fcresi doldu",
     "On the screen, open APL TV \u203a Settings \u203a Add a playlist \u203a From your phone, then scan the new code.": "Ekranda APL TV \u203a Ayarlar \u203a Oynatma Listesi Ekle \u203a Telefonunuzdan'\u0131 a\u00e7\u0131n, sonra yeni kodu taray\u0131n.",
     "Send your playlist to the screen. It goes straight to it on your Wi-Fi, through no other website.": "Oynatma listenizi ekrana g\u00f6nderin. Ba\u015fka bir web sitesinden ge\u00e7meden, do\u011frudan Wi-Fi a\u011f\u0131n\u0131z \u00fczerinden gider.",
@@ -4745,6 +4860,9 @@ var PHONE_TR = {
 };
 /* The phone page in Spanish, keyed by its English texts */
 var PHONE_ES = {
+    "Or choose a file on this phone": "O elige un archivo en este tel\u00e9fono",
+    "This file is too big (40 MB at most).": "Este archivo es demasiado grande (40 MB como m\u00e1ximo).",
+    "This file is not an M3U playlist.": "Este archivo no es una lista M3U.",
     "This code has expired": "Este c\u00f3digo ha caducado",
     "On the screen, open APL TV \u203a Settings \u203a Add a playlist \u203a From your phone, then scan the new code.": "En la pantalla, abre APL TV \u203a Ajustes \u203a A\u00f1adir una lista \u203a Desde el m\u00f3vil y escanea el c\u00f3digo nuevo.",
     "Send your playlist to the screen. It goes straight to it on your Wi-Fi, through no other website.": "Env\u00eda tu lista a la pantalla. Llega directamente por tu wifi, sin pasar por ninguna otra web.",
@@ -4790,6 +4908,9 @@ var PHONE_ES = {
 };
 /* The phone page in Arabic, keyed by its English texts */
 var PHONE_AR = {
+    "Or choose a file on this phone": "\u0623\u0648 \u0627\u062e\u062a\u0631 \u0645\u0644\u0641\u064b\u0627 \u0639\u0644\u0649 \u0647\u0630\u0627 \u0627\u0644\u0647\u0627\u062a\u0641",
+    "This file is too big (40 MB at most).": "\u0647\u0630\u0627 \u0627\u0644\u0645\u0644\u0641 \u0643\u0628\u064a\u0631 \u062c\u062f\u064b\u0627 (40 \u0645\u064a\u063a\u0627\u0628\u0627\u064a\u062a \u0643\u062d\u062f \u0623\u0642\u0635\u0649).",
+    "This file is not an M3U playlist.": "\u0647\u0630\u0627 \u0627\u0644\u0645\u0644\u0641 \u0644\u064a\u0633 \u0642\u0627\u0626\u0645\u0629 \u062a\u0634\u063a\u064a\u0644 M3U.",
     "This code has expired": "\u0627\u0646\u062a\u0647\u062a \u0635\u0644\u0627\u062d\u064a\u0629 \u0647\u0630\u0627 \u0627\u0644\u0631\u0645\u0632",
     "On the screen, open APL TV \u203a Settings \u203a Add a playlist \u203a From your phone, then scan the new code.": "\u0639\u0644\u0649 \u0627\u0644\u0634\u0627\u0634\u0629\u060c \u0627\u0641\u062a\u062d APL TV \u203a \u0627\u0644\u0625\u0639\u062f\u0627\u062f\u0627\u062a \u203a \u0625\u0636\u0627\u0641\u0629 \u0642\u0627\u0626\u0645\u0629 \u062a\u0634\u063a\u064a\u0644 \u203a \u0645\u0646 \u0647\u0627\u062a\u0641\u0643\u060c \u062b\u0645 \u0627\u0645\u0633\u062d \u0627\u0644\u0631\u0645\u0632 \u0627\u0644\u062c\u062f\u064a\u062f.",
     "Send your playlist to the screen. It goes straight to it on your Wi-Fi, through no other website.": "\u0623\u0631\u0633\u0644 \u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u062a\u0634\u063a\u064a\u0644 \u0625\u0644\u0649 \u0627\u0644\u0634\u0627\u0634\u0629. \u062a\u0635\u0644 \u0625\u0644\u064a\u0647\u0627 \u0645\u0628\u0627\u0634\u0631\u0629\u064b \u0639\u0628\u0631 \u0634\u0628\u0643\u0629 Wi-Fi \u0644\u062f\u064a\u0643\u060c \u062f\u0648\u0646 \u0627\u0644\u0645\u0631\u0648\u0631 \u0628\u0623\u064a \u0645\u0648\u0642\u0639 \u0622\u062e\u0631.",
@@ -4833,7 +4954,7 @@ var PHONE_AR = {
     "User agent (optional)": "User agent (\u0627\u062e\u062a\u064a\u0627\u0631\u064a)",
     "The name APL TV gives your provider's server, for its lists and its streams. Empty: automatic (APL TV tries the names players use if the server refuses it).": "\u0627\u0644\u0627\u0633\u0645 \u0627\u0644\u0630\u064a \u064a\u0639\u0637\u064a\u0647 APL TV \u0644\u062e\u0627\u062f\u0645 \u0645\u0632\u0648\u0651\u062f\u0643\u060c \u0644\u0642\u0648\u0627\u0626\u0645\u0647 \u0648\u0628\u062b\u0651\u0647. \u0641\u0627\u0631\u063a: \u062a\u0644\u0642\u0627\u0626\u064a (\u064a\u062c\u0631\u0651\u0628 APL TV \u0627\u0644\u0623\u0633\u0645\u0627\u0621 \u0627\u0644\u062a\u064a \u062a\u0633\u062a\u062e\u062f\u0645\u0647\u0627 \u0627\u0644\u0645\u0634\u063a\u0651\u0644\u0627\u062a \u0625\u0630\u0627 \u0631\u0641\u0636\u0647 \u0627\u0644\u062e\u0627\u062f\u0645)."
 };
-function phonePage(lang, token, ok, sealed) {
+function phonePage(lang, token, ok, sealed, files) {
     var fr = /^fr/i.test(lang || ""), pl = /^pl/i.test(lang || ""), it = /^it/i.test(lang || ""), pt = /^pt/i.test(lang || ""), de = /^de/i.test(lang || ""), tr = /^tr/i.test(lang || ""), es = /^es/i.test(lang || ""), ar = /^ar/i.test(lang || ""), html = ar ? "<html dir=rtl lang=ar>" : "<html>";
     function t(en, f) { return fr ? f : (pl && PHONE_PL[en]) || (it && PHONE_IT[en]) || (pt && PHONE_PT[en]) || (de && PHONE_DE[en]) || (tr && PHONE_TR[en]) || (es && PHONE_ES[en]) || (ar && PHONE_AR[en]) || en; }
     var css = phoneCss();
@@ -4850,7 +4971,8 @@ function phonePage(lang, token, ok, sealed) {
         "<div class=row><label>" + t("Password", "Mot de passe") + "</label><input id=pass type=password autocapitalize=off autocorrect=off></div></div>" +
         "<p class=hint>" + t("The three details your provider gave you. A get.php link pasted in Server works too.", "Les trois infos données par ton fournisseur. Un lien get.php collé dans Serveur marche aussi.") + "</p></div>" +
         "<div id=fm class=hide><div class=card><label>" + t("Playlist address (M3U)", "Adresse de la playlist (M3U)") + "</label><input id=url inputmode=url autocapitalize=off autocorrect=off placeholder='http://…/playlist.m3u'></div>" +
-        "<p class=hint>" + t("Paste the link of your M3U playlist.", "Colle le lien de ta playlist M3U.") + "</p></div>" +
+        "<p class=hint>" + t("Paste the link of your M3U playlist.", "Colle le lien de ta playlist M3U.") + "</p>" +
+        (files ? "<button class=more id=pf type=button>" + t("Or choose a file on this phone", "Ou choisis un fichier sur ce téléphone") + "</button><input type=file id=file class=hide>" : "") + "</div>" +
         "<div id=fs class=hide><div class=card><label>" + t("Portal address", "Adresse du portail") + "</label><input id=portal inputmode=url autocapitalize=off autocorrect=off placeholder='http://example.com:8080/c/'>" +
         "<div class=row><label>" + t("MAC address", "Adresse MAC") + "</label><input id=mac autocapitalize=characters autocorrect=off placeholder='00:1A:79:12:34:56'></div>" +
         // (2.0.2, #84) the MAG box the portal expects, as in Settings > the playlist > Box Model
@@ -4886,16 +5008,32 @@ function phonePage(lang, token, ok, sealed) {
         "$('go').textContent=m=='plex'?" + JSON.stringify(t("Show the Plex code on the TV", "Afficher le code Plex sur la TV")) + ":" + JSON.stringify(t("Send to the screen", "Envoyer \u00E0 l'\u00E9cran")) + "}" +
         "$('more').onclick=function(){$('more').className='hide';$('fuab').className=''};" +
         "$('bx').onclick=function(){sw('xtream')};$('bm').onclick=function(){sw('m3u')};$('bs').onclick=function(){sw('stalker')};$('bj').onclick=function(){sw('jellyfin')};$('bp').onclick=function(){sw('plex')};" +
+        // (2.5.5) opened from "From a File" on the screen: the M3U page first
+        "if(/[?&]m=m3u/.test(location.search))sw('m3u');" +
         "$('go').onclick=function(){var b={type:mode,name:$('name').value,epg:$('epg').value,tmdb:$('tmdb').value.trim()};if((mode=='xtream'||mode=='m3u')&&$('ua').value.trim())b.ua=$('ua').value.trim().slice(0,200);" +
         "var only=function(m){if(b.tmdb){b.type='key';return true}$('msg').textContent=m;return false};" +
         "if(mode=='xtream'){b.server=$('server').value;b.user=$('user').value;b.pass=$('pass').value;if(!b.server||(!/get\\.php/i.test(b.server)&&(!b.user||!b.pass))){if(!only(" + JSON.stringify(t("Fill in the server, the username and the password.", "Remplis le serveur, l'identifiant et le mot de passe.")) + "))return}}" +
         "else if(mode=='stalker'){b.portal=$('portal').value;b.mac=$('mac').value;b.stb=$('stb').value;b.sn=$('sn').value.trim();b.id1=$('id1').value.trim();b.id2=$('id2').value.trim();if(!b.portal||b.mac.replace(/[^0-9a-f]/gi,'').length!=12){if(!only(" + JSON.stringify(t("Fill in the portal and a MAC address like 00:1A:79:12:34:56.", "Remplis le portail et une adresse MAC comme 00:1A:79:12:34:56.")) + "))return}}" +
         "else if(mode=='jellyfin'){b.server=$('jserver').value;b.user=$('juser').value;b.pass=$('jpass').value;b.epg='';if(!b.server||!b.user){if(!only(" + JSON.stringify(t("Fill in the server's address and your user name.", "Remplis l'adresse du serveur et ton nom d'utilisateur.")) + "))return}}" +
         "else if(mode=='plex'){b.name='';b.epg=''}" +
+        "else if(FT){b.file=FN;b.url=''}" +
         "else{b.url=$('url').value;if(!b.url){if(!only(" + JSON.stringify(t("Paste the playlist's link.", "Colle le lien de la playlist.")) + "))return}}" +
-        "$('go').disabled=true;$('msg').textContent='';var x=new XMLHttpRequest();x.open('POST','/submit');x.setRequestHeader('Content-Type','application/json');" +
+        "$('go').disabled=true;$('msg').textContent='';if(b.file){sendParts(function(n){b.parts=n;post(b)});return}post(b)};" +
+        // (2.5.5) a file: its text cut in pieces, each one locked with its place, then the item that names it
+        "var FT='',FN='',NOANS=" + JSON.stringify(t("The screen did not answer. Is the phone on the same Wi-Fi?", "L'écran n'a pas répondu. Le téléphone est-il sur le même Wi-Fi ?")) + ";" +
+        "function sendParts(done){var P=[],i=0,e,n=0,fails=0;while(i<FT.length){e=Math.min(FT.length,i+150000);if(e<FT.length&&(FT.charCodeAt(e-1)&0xFC00)==0xD800)e--;P.push(FT.slice(i,e));i=e}" +
+        "function bad(){if(++fails>40){$('go').disabled=false;$('msg').textContent=NOANS;return}setTimeout(next,700)}" +
+        "function next(){if(n>=P.length){done(P.length);return}$('msg').textContent=Math.round(n*100/P.length)+' %';var x=new XMLHttpRequest();x.open('POST','/submit/part');x.setRequestHeader('Content-Type','application/json');" +
+        "x.onload=function(){if(x.status==200){n++;fails=0;next()}else if(x.status==429)setTimeout(next,250);else if(x.status==403){$('go').disabled=false;$('msg').textContent=" + JSON.stringify(t("This code has expired: scan the new one on the screen.", "Ce code a expiré : scanne le nouveau sur l'écran.")) + "}else bad()};x.onerror=bad;" +
+        "x.send(JSON.stringify({k:K,n:n,box:B.seal(KEY,'part '+n,P[n])}))}next()}" +
+        "if($('pf')){$('pf').onclick=function(){$('file').click()};$('file').onchange=function(){var f=$('file').files[0];if(!f)return;" +
+        "if(f.size>40000000){$('msg').textContent=" + JSON.stringify(t("This file is too big (40 MB at most).", "Ce fichier est trop gros (40 Mo maximum).")) + ";return}" +
+        "var r=new FileReader(),old=false;r.onload=function(){var s=String(r.result||'');if(!old&&s.indexOf('\\uFFFD')>=0){old=true;r.readAsText(f,'windows-1252');return}" +
+        "if(!/#EXTM3U|#EXTINF/i.test(s.slice(0,4096))){FT='';$('msg').textContent=" + JSON.stringify(t("This file is not an M3U playlist.", "Ce fichier n'est pas une playlist M3U.")) + ";return}" +
+        "FT=s;FN=f.name.slice(0,120);$('url').value='';$('pf').textContent=FN;$('msg').textContent=''};r.readAsText(f)};$('url').oninput=function(){if(FT&&$('url').value){FT='';FN='';$('pf').textContent=" + JSON.stringify(t("Or choose a file on this phone", "Ou choisis un fichier sur ce téléphone")) + "}}}" +
+        "function post(b){var x=new XMLHttpRequest();x.open('POST','/submit');x.setRequestHeader('Content-Type','application/json');" +
         "x.onload=function(){if(x.status==200){$('form').className='hide';$('done').className='done';if(b.type=='key')$('donep').textContent=" + JSON.stringify(t("Look at your screen: APL TV is checking your TMDB key.", "Regarde ton écran : APL TV vérifie ta clé TMDB.")) + ";else if(mode=='plex')$('donep').textContent=" + JSON.stringify(t("Look at your TV: the Plex code is there. Type it on plex.tv/link.", "Regarde ta TV : le code Plex y est. Tape-le sur plex.tv/link.")) + "}else{$('go').disabled=false;$('msg').textContent=x.status==403?" + JSON.stringify(t("This code has expired: scan the new one on the screen.", "Ce code a expiré : scanne le nouveau sur l'écran.")) + ":" + JSON.stringify(t("The screen did not answer. Is the phone on the same Wi-Fi?", "L'écran n'a pas répondu. Le téléphone est-il sur le même Wi-Fi ?")) + "}};" +
-        "x.onerror=function(){$('go').disabled=false;$('msg').textContent=" + JSON.stringify(t("The screen did not answer. Is the phone on the same Wi-Fi?", "L'écran n'a pas répondu. Le téléphone est-il sur le même Wi-Fi ?")) + "};x.send(JSON.stringify(SEAL?{k:K,box:B.seal(KEY,'submit',JSON.stringify(b))}:(b.k=K,b)))};" +
+        "x.onerror=function(){$('go').disabled=false;$('msg').textContent=" + JSON.stringify(t("The screen did not answer. Is the phone on the same Wi-Fi?", "L'écran n'a pas répondu. Le téléphone est-il sur le même Wi-Fi ?")) + "};x.send(JSON.stringify(SEAL?{k:K,box:B.seal(KEY,'submit',JSON.stringify(b))}:(b.k=K,b)))}" +
         "</script></body></html>";
 }
 
@@ -5881,7 +6019,23 @@ function handler(req, res) {
     if (path === "/" || path === "/s") {
         var good = sessionOk(q.k);
         if (q.k && !good) wrongCode();
-        send(res, 200, phonePage(req.headers["accept-language"], good ? q.k : "", good, good && session.sealed), "text/html; charset=utf-8");
+        send(res, 200, phonePage(req.headers["accept-language"], good ? q.k : "", good, good && session.sealed, good && session.takesFiles), "text/html; charset=utf-8");
+        return;
+    }
+    /* (2.5.5, #191) A playlist file chosen on the phone, in locked pieces (the app opens them): four at most wait here,
+       the phone tries again until the app has taken them, so this service never holds the whole file */
+    if (path === "/submit/part" && req.method === "POST") {
+        readBody(req, 900000, function (body) {
+            var b = null;
+            try { b = JSON.parse(body); } catch (e) {}
+            if (!b || !sessionOk(b.k)) { wrongCode(); send(res, 403, { ok: 0 }); return; }
+            if (!session.takesFiles || typeof b.box !== "string" || !(b.n >= 0 && b.n < 400)) { send(res, 400, { ok: 0 }); return; }
+            session.parts = session.parts || {};
+            if (session.parts[b.n] === undefined && Object.keys(session.parts).length >= 4) { send(res, 429, { ok: 0 }); return; }
+            session.parts[b.n] = b.box;
+            session.at = Date.now();
+            send(res, 200, { ok: 1 });
+        });
         return;
     }
     if (path === "/submit" && req.method === "POST") {
@@ -5970,7 +6124,7 @@ function handler(req, res) {
             var b = null;
             try { b = JSON.parse(body); } catch (e) {}
             if (!b || !/^https?:\/\//i.test(String(b.url || ""))) { send(res, 400, { error: "no url" }); return; }
-            tsStart(String(b.url), +b.max || 0, function (err, r) { if (err) send(res, 502, { error: err.message }); else send(res, 200, tsInfo(r)); });
+            tsStart(String(b.url), +b.max || 0, String(b.ua || "").slice(0, 200), /^https?:\/\//i.test(String(b.alt || "")) ? String(b.alt) : "", function (err, r) { if (err) send(res, 502, { error: err.message }); else send(res, 200, tsInfo(r)); });
         });
         return;
     }
@@ -6039,17 +6193,19 @@ function handler(req, res) {
             var o = null;
             try { o = JSON.parse(body); } catch (e) {}
             // seal: the app puts a key in the QR code and opens the boxes (2.0); "sealed" in the answer: this service can
-            session = { token: newToken(), at: Date.now(), wrong: 0, sealed: !!(o && o.seal) };
+            session = { token: newToken(), at: Date.now(), wrong: 0, sealed: !!(o && o.seal), takesFiles: !!(o && o.seal && o.files) };
             pending = [];
-            send(res, 200, { token: session.token, sealed: 1, urls: lanAddresses().map(function (a) { return "http://" + a + ":" + PORT + "/?k=" + session.token; }) });
+            // files: a playlist chosen on the phone can come too (/submit/part)
+            send(res, 200, { token: session.token, sealed: 1, files: 1, urls: lanAddresses().map(function (a) { return "http://" + a + ":" + PORT + "/?k=" + session.token; }) });
         });
         return;
     }
     if (path === "/session/close") { session = null; pending = []; send(res, 200, { ok: 1 }); return; }
     if (path === "/pending") {
         if (!sessionOk(q.k)) { send(res, 200, { items: [], expired: true }); return; }
-        var items = pending; pending = [];
-        send(res, 200, { items: items });
+        var items = pending, parts = session.parts; pending = [];
+        session.parts = null;
+        send(res, 200, parts ? { items: items, parts: parts } : { items: items });
         return;
     }
     /* A request with the headers a Stalker (MAG) portal wants: the TV's browser refuses to send a Cookie or

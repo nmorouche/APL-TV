@@ -372,6 +372,8 @@
         acts.push(["film", T("Your Media Server"), function () { TV.setup.media(); }]);
         // (2.0, n°128) a new TV: everything of the old one, with a code
         if (TV.account && TV.account.moveIn) acts.push(["download", T("From Another Screen"), TV.setup.move]);
+        // a store's package: something to watch in one press, for those who come with no playlist (its reviewers too)
+        if (TV.STORE && TV.setup.free) { acts.push(["play", T("Public Domain Movies"), TV.setup.free]); e.className += " empty--more"; }
         var tiles = acts.map(function (a, i) { var b = el("div", i ? "btn" : "btn btn--primary", TV.icon(a[0], 30) + esc(a[1])); e.appendChild(b); return b; });
         page.appendChild(e);
         heroNav = new TV.Nav({ onSelect: function (i) { acts[i][2](); } });
@@ -945,7 +947,8 @@
         if (x.id === undefined) return String(x.name || "");
         if (x.kind !== "movie" && x.kind !== "series") return String(x.id);
         var r = D.resumeOf(x.id);
-        return x.id + (r ? "@" + Math.round((r.pos || 0) / 60) + (r.done ? "d" : "") + (r.epLabel || "") : "") + (D.watched(x) ? "w" : "");
+        var st = x.kind === "series" && D.seriesState ? D.seriesState(x) : null;
+        return x.id + (st ? "#" + st.st + st.n + "/" + st.of + (st.ended ? "e" : "") : "") + (r ? "@" + Math.round((r.pos || 0) / 60) + (r.done ? "d" : "") + (r.epLabel || "") : "") + (D.watched(x) ? "w" : "");
     }
     function rowSig(title, items, kind) { return homeGen + "|" + kind + (TV.pref("cardShape") === "landscape" ? "L" : "") + "|" + title + "|" + items.map(stateOf).join(","); }
     function nextRow() {

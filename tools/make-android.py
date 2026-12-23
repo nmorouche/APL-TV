@@ -5,6 +5,8 @@
     python tools/make-android.py --dev        your own devices, with the development log (js/dev.local.js)
     python tools/make-android.py --store play     (2.0) Google Play: an .aab, no personal file, no self-install
     python tools/make-android.py --store amazon   (2.0) Amazon Appstore (Fire TV): an .apk, the same
+    ... --try 1   the same version sent again to a store, which refuses a number it already had (1 to 9)
+    The stores' app is com.aplsuite.apltv, GitHub's com.knikt.apltv: two apps for Android (android/app/build.gradle)
     Stores forbid an app installing its own .apk: their packages have no install permission (android/app/src/store)
     and leave the updates of the package to the store; the pages still update themselves. Same signing key.
 
@@ -98,7 +100,7 @@ os.makedirs(helper_dir)
 js = (
     "global.APLTV_NO_START = true; var s = require(process.argv[1]); var fs = require('fs'), path = require('path'), out = process.argv[2];"
     "[['en', 'en-US'], ['fr', 'fr-FR'], ['pl', 'pl-PL'], ['it', 'it-IT'], ['pt', 'pt-BR'], ['de', 'de-DE'], ['tr', 'tr-TR'], ['es', 'es-ES'], ['ar', 'ar']].forEach(function (l) {"
-    " fs.writeFileSync(path.join(out, 'phone-' + l[0] + '.html'), s.phonePage(l[1], '__APLTV_TOKEN__', true, true));"
+    " fs.writeFileSync(path.join(out, 'phone-' + l[0] + '.html'), s.phonePage(l[1], '__APLTV_TOKEN__', true, true, true));"
     " fs.writeFileSync(path.join(out, 'expired-' + l[0] + '.html'), s.phonePage(l[1], '', false));"
     " fs.writeFileSync(path.join(out, 'edit-' + l[0] + '.html'), s.editPage(l[1], '__APLTV_TOKEN__', true));"
     " fs.writeFileSync(path.join(out, 'edit-expired-' + l[0] + '.html'), s.editPage(l[1], '', false)); });"
@@ -138,7 +140,7 @@ keytool = os.path.join(java, "bin", "keytool") if java else "keytool"
 # ---- the signing key: always the same one (see the top of this file). A key made by mistake would
 # sign packages that cannot update the installed app, so a new key is only made with --new-key.
 unsigned = "--unsigned" in sys.argv
-args = [gradle, "-p", AND, "--no-daemon", "-q", "bundleRelease" if store == "play" else "assembleRelease", "-PaplVersion=" + version] + (["-PaplDebuggable=1"] if dev else []) + (["-PaplStore=" + store] if store else [])
+args = [gradle, "-p", AND, "--no-daemon", "-q", "bundleRelease" if store == "play" else "assembleRelease", "-PaplVersion=" + version] + (["-PaplDebuggable=1"] if dev else []) + (["-PaplStore=" + store, "-PaplTry=" + (sys.argv[sys.argv.index("--try") + 1] if "--try" in sys.argv else "0")] if store else [])
 if not unsigned:
     jks, pw = os.environ.get("APL_KEYSTORE_FILE"), os.environ.get("APL_KEYSTORE_PASS")
     if not jks:
